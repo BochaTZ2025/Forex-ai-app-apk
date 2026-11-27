@@ -6,6 +6,7 @@ import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.webkit.WebView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -56,7 +57,10 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -76,9 +80,11 @@ import com.example.data.model.AlertSource
 import com.example.data.model.TradeBias
 import com.example.data.model.TradeSetup
 import com.example.ui.components.BiasBadge
+import com.example.ui.components.DerivChartView
 import com.example.ui.components.GlassCard
 import com.example.ui.components.LegalDisclaimerFooter
 import com.example.ui.components.LiveCandlestickChart
+import com.example.ui.components.RealTradingViewChart
 import com.example.ui.components.VolatilityLockoutBanner
 import com.example.ui.theme.BearishCrimson
 import com.example.ui.theme.BearishCrimsonDim
@@ -93,6 +99,7 @@ import com.example.ui.theme.SurfaceHigher
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.viewmodel.AiAnalysisState
+import com.example.ui.viewmodel.ChartSource
 import com.example.ui.viewmodel.FxVisionViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -113,6 +120,8 @@ fun AnalyzeScreen(
     val isDemoActive by viewModel.isDemoChartActive.collectAsStateWithLifecycle()
     val analysisState by viewModel.analysisState.collectAsStateWithLifecycle()
     val autoNotify by viewModel.autoNotifyEntries.collectAsStateWithLifecycle()
+    val selectedChartSource by viewModel.selectedChartSource.collectAsStateWithLifecycle()
+    var derivWebView by remember { mutableStateOf<WebView?>(null) }
 
     val currentInstrument = marketMap[selectedPair] ?: marketMap.values.firstOrNull()
     val imminentNews = viewModel.hasImminentRedFolderNews()
@@ -144,53 +153,73 @@ fun AnalyzeScreen(
             VolatilityLockoutBanner(event = imminentNews)
             if (imminentNews != null) Spacer(Modifier.height(12.dp))
 
-            // 1. LIVE INTERACTIVE CANDLESTICK CHART
+            // 1. LIVE INTERACTIVE MT5-STYLE CANDLESTICK CHART
             GlassCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Box(
                                 modifier = Modifier
                                     .size(8.dp)
                                     .clip(RoundedCornerShape(50))
-                                    .background(BullishEmerald)
+                                    .background(if (currentInstrument?.isLiveFeedConnected == true) BullishEmerald else GoldAccent)
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "LIVE MARKET TERMINAL",
+                                text = currentInstrument?.dataSourceLabel?.uppercase() ?: "CONNECTING MT5 FEED",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = BullishEmerald,
+                                color = if (currentInstrument?.isLiveFeedConnected == true) BullishEmerald else GoldAccent,
                                 fontWeight = FontWeight.Bold
                             )
                         }
                         Spacer(Modifier.height(2.dp))
                         Text(
                             text = currentInstrument?.let {
-                                "${it.symbol}  ${it.formatPrice(it.livePrice)}"
+                                "${it.symbol}  ${it.formatPrice(it.bidPrice)}"
                             } ?: "$selectedPair  Loading...",
                             style = MaterialTheme.typography.headlineSmall,
                             color = TextPrimary
                         )
+                        if (currentInstrument != null) {
+                            Text(
+                                text = "Bid ${currentInstrument.formatPrice(currentInstrument.bidPrice)}  •  Ask ${currentInstrument.formatPrice(currentInstrument.askPrice)}  •  Spread ${currentInstrument.spreadPoints} pts",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted
+                            )
+                        }
                     }
 
-                    if (currentInstrument != null) {
-                        val isPositive = currentInstrument.changePct >= 0.0
-                        val pctColor = if (isPositive) BullishEmerald else BearishCrimson
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (isPositive) BullishEmeraldDim else BearishCrimsonDim)
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (currentInstrument != null) {
+                            val isPositive = currentInstrument.changePct >= 0.0
+                            val pctColor = if (isPositive) BullishEmerald else BearishCrimson
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (isPositive) BullishEmeraldDim else BearishCrimsonDim)
+                                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = "${if (isPositive) "+" else ""}%.2f%%".format(currentInstrument.changePct),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = pctColor,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = { viewModel.refreshMarketFeed() },
+                            modifier = Modifier.testTag("refresh_market_feed_button")
                         ) {
-                            Text(
-                                text = "${if (isPositive) "+" else ""}%.2f%%".format(currentInstrument.changePct),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = pctColor,
-                                fontWeight = FontWeight.Bold
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Sync live MT5 chart",
+                                tint = CyanSignal,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
@@ -235,11 +264,13 @@ fun AnalyzeScreen(
                 Spacer(Modifier.height(6.dp))
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    listOf("M5", "M15", "H1", "H4").forEach { tf ->
+                    listOf("M1", "M5", "M15", "M30", "H1", "H4", "D1").forEach { tf ->
                         val selected = tf == selectedTimeframe
                         Box(
                             modifier = Modifier
@@ -251,7 +282,7 @@ fun AnalyzeScreen(
                                     RoundedCornerShape(8.dp)
                                 )
                                 .clickable { viewModel.selectTimeframe(tf) }
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .padding(horizontal = 11.dp, vertical = 6.dp)
                         ) {
                             Text(
                                 text = tf,
@@ -261,32 +292,95 @@ fun AnalyzeScreen(
                             )
                         }
                     }
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        text = if (currentInstrument?.isLiveFeedConnected == true) "Spot Synced" else "Live Stream",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextMuted
-                    )
                 }
 
                 Spacer(Modifier.height(10.dp))
 
-                if (currentInstrument != null) {
-                    val activeSetup = (analysisState as? AiAnalysisState.Success)?.setup
-                    LiveCandlestickChart(
-                        instrument = currentInstrument,
-                        activeSetup = activeSetup
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(210.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(BgPrimary),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        CircularProgressIndicator(color = GoldAccent)
+                // Chart Source Selector: Deriv | TradingView | SMC Overlay
+                Text(
+                    text = "CHART SOURCE",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ChartSource.entries.forEach { source ->
+                        val active = source == selectedChartSource
+                        val accentColor = when (source) {
+                            ChartSource.DERIV -> BearishCrimson
+                            ChartSource.TRADINGVIEW -> BullishEmerald
+                            ChartSource.SMC_OVERLAY -> GoldAccent
+                        }
+                        val accentBg = when (source) {
+                            ChartSource.DERIV -> BearishCrimsonDim
+                            ChartSource.TRADINGVIEW -> BullishEmeraldDim
+                            ChartSource.SMC_OVERLAY -> GoldAccentDim
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) accentBg else SurfaceHigher)
+                                .border(
+                                    1.dp,
+                                    if (active) accentColor else BorderGlass,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .clickable { viewModel.selectChartSource(source) }
+                                .padding(vertical = 9.dp)
+                                .testTag("chart_source_${source.name.lowercase()}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = source.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (active) accentColor else TextMuted,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                when (selectedChartSource) {
+                    ChartSource.DERIV -> {
+                        DerivChartView(
+                            onSwitchToFallback = { viewModel.selectChartSource(ChartSource.TRADINGVIEW) },
+                            onWebViewReady = { derivWebView = it }
+                        )
+                    }
+                    ChartSource.TRADINGVIEW -> {
+                        RealTradingViewChart(
+                            symbol = selectedPair,
+                            timeframe = selectedTimeframe,
+                            onSwitchToNativeFallback = { viewModel.selectChartSource(ChartSource.SMC_OVERLAY) }
+                        )
+                    }
+                    ChartSource.SMC_OVERLAY -> {
+                        if (currentInstrument != null) {
+                            val activeSetup = (analysisState as? AiAnalysisState.Success)?.setup
+                            LiveCandlestickChart(
+                                instrument = currentInstrument,
+                                activeSetup = activeSetup
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(250.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(BgPrimary),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator(color = GoldAccent)
+                            }
+                        }
                     }
                 }
 
@@ -297,7 +391,18 @@ fun AnalyzeScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Button(
-                        onClick = { viewModel.scanSelectedLiveChart() },
+                        onClick = {
+                            if (selectedChartSource == ChartSource.DERIV) {
+                                val captured = derivWebView?.let { captureNonBlankWebViewBitmap(it) }
+                                if (captured != null) {
+                                    viewModel.analyzeChartBitmap(captured, null)
+                                } else {
+                                    viewModel.scanSelectedLiveChart()
+                                }
+                            } else {
+                                viewModel.scanSelectedLiveChart()
+                            }
+                        },
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
@@ -310,7 +415,10 @@ fun AnalyzeScreen(
                     ) {
                         Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("AI Scan Live Chart", fontWeight = FontWeight.Bold)
+                        Text(
+                            text = if (selectedChartSource == ChartSource.DERIV) "AI Scan Deriv Chart" else "AI Scan Live Chart",
+                            fontWeight = FontWeight.Bold
+                        )
                     }
 
                     if (currentInstrument != null) {
@@ -870,6 +978,30 @@ private fun LevelBox(
                 modifier = Modifier.size(14.dp)
             )
         }
+    }
+}
+
+private fun captureNonBlankWebViewBitmap(webView: WebView): Bitmap? {
+    if (webView.width <= 0 || webView.height <= 0) return null
+    return try {
+        val bmp = Bitmap.createBitmap(webView.width, webView.height, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bmp)
+        webView.draw(canvas)
+        val bgPixel = bmp.getPixel(0, 0)
+        var diffCount = 0
+        val stepX = (bmp.width / 8).coerceAtLeast(1)
+        val stepY = (bmp.height / 8).coerceAtLeast(1)
+        for (x in stepX until bmp.width step stepX) {
+            for (y in stepY until bmp.height step stepY) {
+                if (bmp.getPixel(x, y) != bgPixel) diffCount++
+            }
+        }
+        if (diffCount >= 4) bmp else {
+            bmp.recycle()
+            null
+        }
+    } catch (_: Exception) {
+        null
     }
 }
 

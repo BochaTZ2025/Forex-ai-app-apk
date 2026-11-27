@@ -59,6 +59,12 @@ enum class AppTab(val label: String) {
     JOURNAL("Journal")
 }
 
+enum class ChartSource(val label: String) {
+    DERIV("Deriv"),
+    TRADINGVIEW("TradingView"),
+    SMC_OVERLAY("SMC Overlay")
+}
+
 data class RiskCalcUiState(
     val accountBalanceInput: String = "10000",
     val riskPercent: Double = 1.0,
@@ -86,6 +92,11 @@ class FxVisionViewModel(
 
     private val _selectedTimeframe = MutableStateFlow("M15")
     val selectedTimeframe: StateFlow<String> = _selectedTimeframe.asStateFlow()
+
+    private val _selectedChartSource = MutableStateFlow(ChartSource.TRADINGVIEW)
+    val selectedChartSource: StateFlow<ChartSource> = _selectedChartSource.asStateFlow()
+
+    private val _marketRefreshToken = MutableStateFlow(0L)
 
     private val _selectedImageUri = MutableStateFlow<Uri?>(null)
     val selectedImageUri: StateFlow<Uri?> = _selectedImageUri.asStateFlow()
@@ -150,7 +161,10 @@ class FxVisionViewModel(
         )
 
     val liveMarketState: StateFlow<Map<String, MarketInstrument>> =
-        marketRepo.observeLiveMarket { _selectedTimeframe.value }
+        marketRepo.observeLiveMarket(
+            timeframeProvider = { _selectedTimeframe.value },
+            refreshTrigger = { _marketRefreshToken.value }
+        )
             .map { market ->
                 checkLiveMarketForEntries(market)
                 market
@@ -191,6 +205,15 @@ class FxVisionViewModel(
 
     fun selectTimeframe(tf: String) {
         _selectedTimeframe.value = tf
+    }
+
+    fun selectChartSource(source: ChartSource) {
+        _selectedChartSource.value = source
+    }
+
+    fun refreshMarketFeed() {
+        _marketRefreshToken.value = System.currentTimeMillis()
+        _toastMessage.tryEmit("Syncing live MT5 market candles...")
     }
 
     fun setAutoNotifyEntries(enabled: Boolean) {

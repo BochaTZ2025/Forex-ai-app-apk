@@ -130,12 +130,17 @@ data class MarketInstrument(
     val symbol: String,
     val displayName: String,
     val livePrice: Double,
+    val bidPrice: Double = livePrice,
+    val askPrice: Double = livePrice,
+    val spreadPoints: Int = 0,
     val changePct: Double,
     val decimals: Int,
     val pipSize: Double,
     val pipValuePerStandardLotUsd: Double,
     val candles: List<Candle>,
     val ema20Series: List<Double>,
+    val ema50Series: List<Double> = emptyList(),
+    val rsi14Series: List<Double> = emptyList(),
     val orderBlockHigh: Double,
     val orderBlockLow: Double,
     val detectedPattern: String,
@@ -144,7 +149,9 @@ data class MarketInstrument(
     val m15Trend: TrendDirection,
     val m5Trend: TrendDirection,
     val confluenceScore: Int,
-    val isLiveFeedConnected: Boolean
+    val isLiveFeedConnected: Boolean,
+    val timeframe: String = "M15",
+    val dataSourceLabel: String = "Live Feed"
 ) {
     fun formatPrice(price: Double): String = "%.${decimals}f".format(price)
 }
