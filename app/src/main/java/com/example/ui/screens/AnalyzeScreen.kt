@@ -89,7 +89,6 @@ import com.example.ui.theme.BullishEmeraldDim
 import com.example.ui.theme.CyanSignal
 import com.example.ui.theme.GoldAccent
 import com.example.ui.theme.GoldAccentDim
-import com.example.ui.theme.SurfaceElevated
 import com.example.ui.theme.SurfaceHigher
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
@@ -101,8 +100,7 @@ import kotlinx.coroutines.withContext
 
 @Composable
 fun AnalyzeScreen(
-    viewModel: FxVisionViewModel,
-    onOpenVipModal: () -> Unit
+    viewModel: FxVisionViewModel
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -114,11 +112,10 @@ fun AnalyzeScreen(
     val pickedUri by viewModel.selectedImageUri.collectAsStateWithLifecycle()
     val isDemoActive by viewModel.isDemoChartActive.collectAsStateWithLifecycle()
     val analysisState by viewModel.analysisState.collectAsStateWithLifecycle()
-    val autoBroadcast by viewModel.autoBroadcastEntries.collectAsStateWithLifecycle()
+    val autoNotify by viewModel.autoNotifyEntries.collectAsStateWithLifecycle()
 
     val currentInstrument = marketMap[selectedPair] ?: marketMap.values.firstOrNull()
     val imminentNews = viewModel.hasImminentRedFolderNews()
-    val remainingFree = viewModel.remainingFreeAnalysesToday()
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -201,7 +198,6 @@ fun AnalyzeScreen(
 
                 Spacer(Modifier.height(10.dp))
 
-                // Pair selector chips
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -238,7 +234,6 @@ fun AnalyzeScreen(
 
                 Spacer(Modifier.height(6.dp))
 
-                // Timeframe selector
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -320,7 +315,7 @@ fun AnalyzeScreen(
 
                     if (currentInstrument != null) {
                         OutlinedButton(
-                            onClick = { viewModel.broadcastScannerInstrumentEntry(currentInstrument) },
+                            onClick = { viewModel.triggerScannerInstrumentAlert(currentInstrument) },
                             modifier = Modifier
                                 .height(48.dp)
                                 .testTag("broadcast_live_entry_button"),
@@ -329,9 +324,9 @@ fun AnalyzeScreen(
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = GoldAccent),
                             contentPadding = PaddingValues(horizontal = 12.dp)
                         ) {
-                            Icon(Icons.Default.Campaign, contentDescription = "Broadcast live entry", modifier = Modifier.size(18.dp))
+                            Icon(Icons.Default.Campaign, contentDescription = "Notify entry alert", modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Alert All", style = MaterialTheme.typography.labelLarge)
+                            Text("Notify", style = MaterialTheme.typography.labelLarge)
                         }
                     }
                 }
@@ -358,41 +353,23 @@ fun AnalyzeScreen(
                             color = TextMuted
                         )
                     }
-                    if (remainingFree != Int.MAX_VALUE) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(GoldAccentDim)
-                                .clickable { onOpenVipModal() }
-                                .padding(horizontal = 8.dp, vertical = 5.dp)
-                        ) {
-                            Text(
-                                text = "$remainingFree/3 Free",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = GoldAccent,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(GoldAccentDim)
-                                .padding(horizontal = 8.dp, vertical = 5.dp)
-                        ) {
-                            Text(
-                                text = "VIP UNLIMITED",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = GoldAccent,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(BullishEmeraldDim)
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = "FREE UNLIMITED",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = BullishEmerald,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
 
                 Spacer(Modifier.height(12.dp))
 
-                // Screenshot preview or upload zone
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -451,7 +428,6 @@ fun AnalyzeScreen(
 
                 Spacer(Modifier.height(10.dp))
 
-                // Auto-broadcast entry alert toggle
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -459,19 +435,19 @@ fun AnalyzeScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Auto-Notify All Users on Entry Found",
+                            text = "Auto-Notify When Entry Found",
                             style = MaterialTheme.typography.labelLarge,
                             color = TextPrimary
                         )
                         Text(
-                            text = "Broadcasts setups >= 75% confidence to all app users",
+                            text = "Triggers push notifications on setups >= 75% confidence",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextMuted
                         )
                     }
                     Switch(
-                        checked = autoBroadcast,
-                        onCheckedChange = { viewModel.setAutoBroadcastEntries(it) },
+                        checked = autoNotify,
+                        onCheckedChange = { viewModel.setAutoNotifyEntries(it) },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = BgPrimary,
                             checkedTrackColor = BullishEmerald
@@ -533,7 +509,6 @@ fun AnalyzeScreen(
 
             Spacer(Modifier.height(14.dp))
 
-            // 3. STRUCTURED AI TRADE SETUP RESULT
             when (val state = analysisState) {
                 is AiAnalysisState.Idle -> {
                     GlassCard {
@@ -597,26 +572,13 @@ fun AnalyzeScreen(
                             )
                         }
                         Spacer(Modifier.height(10.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = { viewModel.scanSelectedLiveChart() },
-                                modifier = Modifier.height(44.dp)
-                            ) {
-                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Retry Scan")
-                            }
-                            if (remainingFree <= 0) {
-                                Button(
-                                    onClick = onOpenVipModal,
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = GoldAccent,
-                                        contentColor = BgPrimary
-                                    )
-                                ) {
-                                    Text("Unlock VIP Pro", fontWeight = FontWeight.Bold)
-                                }
-                            }
+                        OutlinedButton(
+                            onClick = { viewModel.scanSelectedLiveChart() },
+                            modifier = Modifier.height(44.dp)
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Retry Scan")
                         }
                     }
                 }
@@ -630,7 +592,7 @@ fun AnalyzeScreen(
                         },
                         onCalculateLot = { viewModel.calculateLotSizeFromSetup(state.setup) },
                         onSaveToJournal = { viewModel.saveSetupToJournal(state.setup) },
-                        onBroadcastAlert = { viewModel.broadcastSetupToAllUsers(state.setup, AlertSource.AI_VISION) }
+                        onTriggerAlert = { viewModel.triggerSetupAlert(state.setup, AlertSource.AI_VISION) }
                     )
                 }
             }
@@ -647,7 +609,7 @@ private fun TradeSetupResultCard(
     onCopy: (String, String) -> Unit,
     onCalculateLot: () -> Unit,
     onSaveToJournal: () -> Unit,
-    onBroadcastAlert: () -> Unit
+    onTriggerAlert: () -> Unit
 ) {
     val accent = when (setup.bias) {
         TradeBias.BULLISH -> BullishEmerald
@@ -655,7 +617,6 @@ private fun TradeSetupResultCard(
         TradeBias.CONSOLIDATION -> GoldAccent
     }
     GlassCard(borderColor = accent.copy(alpha = 0.45f)) {
-        // Header: Pair, Timeframe, Bias, Confidence
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -704,7 +665,6 @@ private fun TradeSetupResultCard(
 
         Spacer(Modifier.height(12.dp))
 
-        // Execution Levels Grid (2x2 + R:R)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -808,7 +768,6 @@ private fun TradeSetupResultCard(
 
         Spacer(Modifier.height(14.dp))
 
-        // Action buttons: Calculate Lot Size, Save to Journal, Alert All Users
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -851,7 +810,7 @@ private fun TradeSetupResultCard(
         if (setup.bias != TradeBias.CONSOLIDATION) {
             Spacer(Modifier.height(8.dp))
             OutlinedButton(
-                onClick = onBroadcastAlert,
+                onClick = onTriggerAlert,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp)
@@ -862,7 +821,7 @@ private fun TradeSetupResultCard(
             ) {
                 Icon(Icons.Default.Campaign, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Send Entry Alert to All App Users", fontWeight = FontWeight.SemiBold)
+                Text("Send Entry Alert Notification", fontWeight = FontWeight.SemiBold)
             }
         }
     }

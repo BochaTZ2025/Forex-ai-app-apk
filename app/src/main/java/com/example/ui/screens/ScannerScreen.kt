@@ -20,11 +20,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Campaign
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -35,16 +32,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.EntryAlert
 import com.example.data.model.MarketInstrument
 import com.example.data.model.TradeBias
-import com.example.data.model.UserTier
 import com.example.ui.components.BiasBadge
 import com.example.ui.components.GlassCard
 import com.example.ui.components.LegalDisclaimerFooter
@@ -56,8 +50,6 @@ import com.example.ui.theme.BullishEmerald
 import com.example.ui.theme.BullishEmeraldDim
 import com.example.ui.theme.CyanSignal
 import com.example.ui.theme.GoldAccent
-import com.example.ui.theme.GoldAccentDim
-import com.example.ui.theme.SurfaceHigher
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.viewmodel.AppTab
@@ -69,16 +61,11 @@ import java.util.Locale
 
 @Composable
 fun ScannerScreen(
-    viewModel: FxVisionViewModel,
-    onOpenVipModal: () -> Unit
+    viewModel: FxVisionViewModel
 ) {
     val sessions by viewModel.sessionStatuses.collectAsStateWithLifecycle()
     val marketMap by viewModel.liveMarketState.collectAsStateWithLifecycle()
     val alertsState by viewModel.entryAlertsState.collectAsStateWithLifecycle()
-    val profileState by viewModel.userProfileState.collectAsStateWithLifecycle()
-
-    val profile = (profileState as? UiState.Success)?.data
-    val isVipOrAdmin = viewModel.isAdminUser || profile?.tierEnum == UserTier.VIP
 
     Column(
         modifier = Modifier
@@ -156,7 +143,7 @@ fun ScannerScreen(
 
             Spacer(Modifier.height(14.dp))
 
-            // 2. MULTI-TIMEFRAME CONFLUENCE WATCHLIST (ZERO HORIZONTAL SCROLL)
+            // 2. MULTI-TIMEFRAME CONFLUENCE WATCHLIST (100% UNLOCKED)
             GlassCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -175,27 +162,23 @@ fun ScannerScreen(
                             color = TextMuted
                         )
                     }
-                    if (!isVipOrAdmin) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(GoldAccentDim)
-                                .clickable { onOpenVipModal() }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = "UNLOCK VIP",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = GoldAccent,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(BullishEmeraldDim)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "ALL 7 OPEN",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = BullishEmerald,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
 
                 Spacer(Modifier.height(12.dp))
 
-                // Table header (compact, fits 360dp cleanly without horizontal scroll)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -224,24 +207,14 @@ fun ScannerScreen(
                     }
                 } else {
                     instruments.forEachIndexed { idx, inst ->
-                        val locked = !isVipOrAdmin && idx >= 2
                         ScannerWatchlistRow(
                             instrument = inst,
-                            locked = locked,
                             onSelectPair = {
-                                if (locked) {
-                                    onOpenVipModal()
-                                } else {
-                                    viewModel.selectPair(inst.symbol)
-                                    viewModel.selectTab(AppTab.ANALYZE)
-                                }
+                                viewModel.selectPair(inst.symbol)
+                                viewModel.selectTab(AppTab.ANALYZE)
                             },
-                            onBroadcast = {
-                                if (locked) {
-                                    onOpenVipModal()
-                                } else {
-                                    viewModel.broadcastScannerInstrumentEntry(inst)
-                                }
+                            onNotify = {
+                                viewModel.triggerScannerInstrumentAlert(inst)
                             }
                         )
                         if (idx < instruments.lastIndex) {
@@ -249,31 +222,11 @@ fun ScannerScreen(
                         }
                     }
                 }
-
-                if (!isVipOrAdmin) {
-                    Spacer(Modifier.height(10.dp))
-                    Button(
-                        onClick = onOpenVipModal,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("scanner_unlock_vip_button"),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = GoldAccent,
-                            contentColor = BgPrimary
-                        )
-                    ) {
-                        Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Unlock All 7 MTF Pairs (Free VIP Trial)", fontWeight = FontWeight.Bold)
-                    }
-                }
             }
 
             Spacer(Modifier.height(14.dp))
 
-            // 3. ALL-USERS ENTRY ALERTS FEED
+            // 3. LIVE ENTRY ALERTS FEED
             GlassCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -289,7 +242,7 @@ fun ScannerScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "All-Users Entry Alerts Feed",
+                            text = "Live Entry Alerts Feed",
                             style = MaterialTheme.typography.titleMedium,
                             color = TextPrimary
                         )
@@ -301,7 +254,7 @@ fun ScannerScreen(
                             .padding(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Text(
-                            text = "REAL-TIME",
+                            text = "AUTO-SCAN",
                             style = MaterialTheme.typography.labelSmall,
                             color = BullishEmerald,
                             fontWeight = FontWeight.Bold
@@ -334,12 +287,12 @@ fun ScannerScreen(
                     is UiState.Success -> {
                         if (state.data.isEmpty()) {
                             Text(
-                                text = "No entry alerts broadcast yet. Scan a chart or tap 'Alert All' on any live pair to notify all app users.",
+                                text = "No entry alerts yet. Scan a chart, tap Notify on any live pair, or wait for the scanner to spot a high-confluence setup.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextMuted
                             )
                         } else {
-                            state.data.take(12).forEach { alert ->
+                            state.data.take(15).forEach { alert ->
                                 EntryAlertItemCard(
                                     alert = alert,
                                     onOpenChart = {
@@ -362,16 +315,14 @@ fun ScannerScreen(
 @Composable
 private fun ScannerWatchlistRow(
     instrument: MarketInstrument,
-    locked: Boolean,
     onSelectPair: () -> Unit,
-    onBroadcast: () -> Unit
+    onNotify: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onSelectPair() }
-            .padding(vertical = 10.dp)
-            .alpha(if (locked) 0.45f else 1f),
+            .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1.35f)) {
@@ -404,13 +355,13 @@ private fun ScannerWatchlistRow(
             modifier = Modifier.weight(0.75f)
         )
         IconButton(
-            onClick = onBroadcast,
+            onClick = onNotify,
             modifier = Modifier.size(36.dp)
         ) {
             Icon(
-                imageVector = if (locked) Icons.Default.Lock else Icons.Default.Campaign,
-                contentDescription = "Broadcast ${instrument.symbol} entry alert",
-                tint = if (locked) TextMuted else GoldAccent,
+                imageVector = Icons.Default.Campaign,
+                contentDescription = "Notify ${instrument.symbol} entry alert",
+                tint = GoldAccent,
                 modifier = Modifier.size(18.dp)
             )
         }
@@ -423,9 +374,9 @@ private fun EntryAlertItemCard(
     onOpenChart: () -> Unit
 ) {
     val accent = if (alert.biasEnum == TradeBias.BEARISH) BearishCrimson else BullishEmerald
-    val timeStr = alert.createdAt?.toDate()?.let {
-        SimpleDateFormat("HH:mm", Locale.getDefault()).format(it)
-    } ?: "Just now"
+    val timeStr = if (alert.createdAtMillis > 0L) {
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(alert.createdAtMillis))
+    } else "Just now"
 
     Column(
         modifier = Modifier
@@ -467,12 +418,6 @@ private fun EntryAlertItemCard(
         Text(
             text = alert.summary,
             style = MaterialTheme.typography.bodySmall,
-            color = TextMuted
-        )
-        Spacer(Modifier.height(4.dp))
-        Text(
-            text = "Signal by ${alert.createdByName} • ${alert.sourceEnum.name.replace('_', ' ')}",
-            style = MaterialTheme.typography.labelSmall,
             color = TextMuted
         )
     }

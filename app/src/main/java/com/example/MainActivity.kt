@@ -35,8 +35,7 @@ import androidx.compose.material.icons.filled.Calculate
 import androidx.compose.material.icons.filled.CandlestickChart
 import androidx.compose.material.icons.filled.Newspaper
 import androidx.compose.material.icons.filled.NotificationsActive
-import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.WorkspacePremium
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Book
 import androidx.compose.material.icons.outlined.Calculate
@@ -59,10 +58,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,7 +68,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -79,46 +75,34 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.core.NotificationHelper
 import com.example.core.configureAppCheck
-import com.example.data.model.UserTier
 import com.example.data.repository.AiVisionRepository
-import com.example.data.repository.FirestoreRepository
+import com.example.data.repository.LocalDataRepository
 import com.example.data.repository.MarketDataRepository
-import com.example.data.repository.attemptAutoSignIn
-import com.example.data.repository.authStateFlow
-import com.example.data.repository.signOutUser
 import com.example.ui.components.LiveEntryBroadcastBanner
-import com.example.ui.screens.AdminStudioModal
+import com.example.ui.screens.AlertSettingsModal
 import com.example.ui.screens.AnalyzeScreen
-import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.CalculatorScreen
 import com.example.ui.screens.JournalScreen
 import com.example.ui.screens.NewsScreen
-import com.example.ui.screens.ProfileSettingsModal
 import com.example.ui.screens.ScannerScreen
-import com.example.ui.screens.VipUpgradeModal
 import com.example.ui.theme.BgPrimary
 import com.example.ui.theme.BorderGlass
 import com.example.ui.theme.BullishEmerald
 import com.example.ui.theme.BullishEmeraldDim
+import com.example.ui.theme.FXVisionTheme
 import com.example.ui.theme.GoldAccent
 import com.example.ui.theme.GoldAccentDim
 import com.example.ui.theme.SurfaceElevated
-import com.example.ui.theme.SurfaceHigher
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
-import com.example.ui.theme.FXVisionTheme
 import com.example.ui.viewmodel.AppTab
 import com.example.ui.viewmodel.FxVisionViewModel
-import com.example.ui.viewmodel.UiState
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // STEP 1: Configure Firebase App Check with launch intent before UI or ViewModels
+        // Configure Firebase App Check with launch intent before UI or ViewModels (required for Gemini AI Logic)
         configureAppCheck(this, intent)
         NotificationHelper.ensureChannel(this)
 
@@ -129,7 +113,7 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = BgPrimary
                 ) {
-                    AppNavigation()
+                    FxVisionRoot()
                 }
             }
         }
@@ -137,77 +121,37 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun AppNavigation() {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
-    val auth = Firebase.auth
-    val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
-
-    LaunchedEffect(Unit) {
-        if (auth.currentUser == null) {
-            attemptAutoSignIn(
-                context = context,
-                credentialManager = credentialManager,
-                onAuthSuccess = {},
-                onUnauthenticated = {},
-                scope = scope
-            )
-        }
-    }
-
-    val user = currentUser
-    if (user == null) {
-        AuthScreen(onAuthSuccess = {})
-    } else {
-        val uid = user.uid
-        key(uid) {
-            val fxViewModel: FxVisionViewModel = viewModel(
-                key = uid,
-                factory = viewModelFactory {
-                    initializer {
-                        val app = checkNotNull(this[APPLICATION_KEY]) {
-                            "APPLICATION_KEY missing from CreationExtras"
-                        }
-                        val databaseId = app.getString(R.string.firestore_database_id)
-                        val db = FirebaseFirestore.getInstance(databaseId)
-                        FxVisionViewModel(
-                            firestoreRepo = FirestoreRepository(db, auth),
-                            aiRepo = AiVisionRepository(),
-                            marketRepo = MarketDataRepository(),
-                            currentUserId = uid
-                        )
-                    }
+fun FxVisionRoot() {
+    val fxViewModel: FxVisionViewModel = viewModel(
+        factory = viewModelFactory {
+            initializer {
+                val app = checkNotNull(this[APPLICATION_KEY]) {
+                    "APPLICATION_KEY missing from CreationExtras"
                 }
-            )
-            FxVisionAppShell(
-                viewModel = fxViewModel,
-                onSignOut = {
-                    signOutUser(credentialManager, scope)
-                }
-            )
+                FxVisionViewModel(
+                    localRepo = LocalDataRepository(app),
+                    aiRepo = AiVisionRepository(),
+                    marketRepo = MarketDataRepository()
+                )
+            }
         }
-    }
+    )
+    FxVisionAppShell(viewModel = fxViewModel)
 }
 
 @Composable
 fun FxVisionAppShell(
-    viewModel: FxVisionViewModel,
-    onSignOut: () -> Unit
+    viewModel: FxVisionViewModel
 ) {
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
 
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
-    val profileState by viewModel.userProfileState.collectAsStateWithLifecycle()
     val activeBannerAlert by viewModel.activeBannerAlert.collectAsStateWithLifecycle()
+    val notificationsEnabled by viewModel.notificationsEnabled.collectAsStateWithLifecycle()
+    val autoNotifyEntries by viewModel.autoNotifyEntries.collectAsStateWithLifecycle()
 
-    val profile = (profileState as? UiState.Success)?.data
-    val isVip = viewModel.isAdminUser || profile?.tierEnum == UserTier.VIP
-
-    var showVipModal by remember { mutableStateOf(false) }
-    var showProfileModal by remember { mutableStateOf(false) }
-    var showAdminModal by remember { mutableStateOf(false) }
+    var showSettingsModal by remember { mutableStateOf(false) }
     var hasNotifPermission by remember {
         mutableStateOf(NotificationHelper.hasNotificationPermission(context))
     }
@@ -222,7 +166,6 @@ fun FxVisionAppShell(
         )
     }
 
-    // Request POST_NOTIFICATIONS smoothly once signed in on Android 13+
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotifPermission) {
             notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -296,34 +239,17 @@ fun FxVisionAppShell(
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(50))
-                                    .background(if (isVip) GoldAccentDim else SurfaceHigher)
-                                    .border(
-                                        1.dp,
-                                        if (isVip) GoldAccent.copy(alpha = 0.6f) else BorderGlass,
-                                        RoundedCornerShape(50)
-                                    )
-                                    .clickable {
-                                        if (viewModel.isAdminUser) showAdminModal = true
-                                        else showVipModal = true
-                                    }
+                                    .background(GoldAccentDim)
+                                    .border(1.dp, GoldAccent.copy(alpha = 0.55f), RoundedCornerShape(50))
+                                    .clickable { viewModel.selectTab(AppTab.SCANNER) }
                                     .padding(horizontal = 10.dp, vertical = 6.dp)
-                                    .testTag("vip_badge_button")
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Default.WorkspacePremium,
-                                        contentDescription = "VIP Tier",
-                                        tint = GoldAccent,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(
-                                        text = if (viewModel.isAdminUser) "ADMIN" else if (isVip) "VIP PRO" else "FREE",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = GoldAccent,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
+                                Text(
+                                    text = "OPEN ACCESS",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = GoldAccent,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
 
                             IconButton(
@@ -332,20 +258,20 @@ fun FxVisionAppShell(
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.NotificationsActive,
-                                    contentDescription = "View all-users entry alerts",
+                                    contentDescription = "View entry alerts",
                                     tint = BullishEmerald
                                 )
                             }
 
                             IconButton(
-                                onClick = { showProfileModal = true },
+                                onClick = { showSettingsModal = true },
                                 modifier = Modifier
                                     .size(42.dp)
-                                    .testTag("profile_settings_button")
+                                    .testTag("alert_settings_button")
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Person,
-                                    contentDescription = "Profile and settings",
+                                    imageVector = Icons.Default.Tune,
+                                    contentDescription = "Notification settings",
                                     tint = TextPrimary
                                 )
                             }
@@ -442,14 +368,8 @@ fun FxVisionAppShell(
 
                 Box(modifier = Modifier.weight(1f)) {
                     when (selectedTab) {
-                        AppTab.ANALYZE -> AnalyzeScreen(
-                            viewModel = viewModel,
-                            onOpenVipModal = { showVipModal = true }
-                        )
-                        AppTab.SCANNER -> ScannerScreen(
-                            viewModel = viewModel,
-                            onOpenVipModal = { showVipModal = true }
-                        )
+                        AppTab.ANALYZE -> AnalyzeScreen(viewModel = viewModel)
+                        AppTab.SCANNER -> ScannerScreen(viewModel = viewModel)
                         AppTab.NEWS -> NewsScreen(viewModel = viewModel)
                         AppTab.CALC -> CalculatorScreen(viewModel = viewModel)
                         AppTab.JOURNAL -> JournalScreen(viewModel = viewModel)
@@ -459,19 +379,10 @@ fun FxVisionAppShell(
         }
     }
 
-    if (showVipModal) {
-        VipUpgradeModal(
-            profile = profile,
-            onActivateTrial = { viewModel.activateFreeVipTrial() },
-            onRedeemCode = { code -> viewModel.redeemPromoCode(code) },
-            onDismiss = { showVipModal = false }
-        )
-    }
-
-    if (showProfileModal) {
-        ProfileSettingsModal(
-            profile = profile,
-            isAdmin = viewModel.isAdminUser,
+    if (showSettingsModal) {
+        AlertSettingsModal(
+            notificationsEnabled = notificationsEnabled,
+            autoNotifyEntries = autoNotifyEntries,
             hasNotificationPermission = hasNotifPermission,
             onRequestNotificationPermission = {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -479,17 +390,8 @@ fun FxVisionAppShell(
                 }
             },
             onToggleNotifications = { viewModel.setNotificationsEnabled(it) },
-            onOpenVipModal = { showVipModal = true },
-            onOpenAdminStudio = { showAdminModal = true },
-            onSignOut = onSignOut,
-            onDismiss = { showProfileModal = false }
-        )
-    }
-
-    if (showAdminModal && viewModel.isAdminUser) {
-        AdminStudioModal(
-            viewModel = viewModel,
-            onDismiss = { showAdminModal = false }
+            onToggleAutoNotify = { viewModel.setAutoNotifyEntries(it) },
+            onDismiss = { showSettingsModal = false }
         )
     }
 }

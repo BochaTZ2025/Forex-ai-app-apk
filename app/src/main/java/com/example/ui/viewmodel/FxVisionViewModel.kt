@@ -2,7 +2,6 @@ package com.example.ui.viewmodel
 
 import android.graphics.Bitmap
 import android.net.Uri
-import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.MarketSessionStatus
@@ -16,18 +15,13 @@ import com.example.data.model.JournalEntry
 import com.example.data.model.JournalStatus
 import com.example.data.model.MarketInstrument
 import com.example.data.model.NewsImpact
-import com.example.data.model.PromoCode
 import com.example.data.model.RiskCalculationResult
 import com.example.data.model.TradeBias
 import com.example.data.model.TradeSetup
-import com.example.data.model.UserProfile
-import com.example.data.model.UserTier
+import com.example.data.model.TrendDirection
 import com.example.data.repository.AiVisionRepository
-import com.example.data.repository.FirestoreRepository
+import com.example.data.repository.LocalDataRepository
 import com.example.data.repository.MarketDataRepository
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -43,7 +37,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlin.math.abs
 
 sealed interface UiState<out T> {
     data object Loading : UiState<Nothing>
@@ -76,22 +69,14 @@ data class RiskCalcUiState(
 )
 
 class FxVisionViewModel(
-    private val firestoreRepo: FirestoreRepository,
+    private val localRepo: LocalDataRepository,
     private val aiRepo: AiVisionRepository,
-    private val marketRepo: MarketDataRepository,
-    private val currentUserId: String
+    private val marketRepo: MarketDataRepository
 ) : ViewModel() {
 
     companion object {
-        private const val TAG = "FxVisionVM"
         private const val STOP_TIMEOUT_MS = 5000L
-        private const val FREE_DAILY_LIMIT = 3L
-        private const val ADMIN_EMAIL = "boazchapile2004@gmail.com"
     }
-
-    val isAdminUser: Boolean = Firebase.auth.currentUser?.let {
-        it.isEmailVerified && (it.email?.equals(ADMIN_EMAIL, ignoreCase = true) == true)
-    } == true
 
     private val _selectedTab = MutableStateFlow(AppTab.ANALYZE)
     val selectedTab: StateFlow<AppTab> = _selectedTab.asStateFlow()
@@ -111,8 +96,8 @@ class FxVisionViewModel(
     private val _analysisState = MutableStateFlow<AiAnalysisState>(AiAnalysisState.Idle)
     val analysisState: StateFlow<AiAnalysisState> = _analysisState.asStateFlow()
 
-    private val _autoBroadcastEntries = MutableStateFlow(true)
-    val autoBroadcastEntries: StateFlow<Boolean> = _autoBroadcastEntries.asStateFlow()
+    private val _autoNotifyEntries = MutableStateFlow(true)
+    val autoNotifyEntries: StateFlow<Boolean> = _autoNotifyEntries.asStateFlow()
 
     private val _riskCalcState = MutableStateFlow(RiskCalcUiState())
     val riskCalcState: StateFlow<RiskCalcUiState> = _riskCalcState.asStateFlow()
@@ -128,34 +113,20 @@ class FxVisionViewModel(
 
     private val seenAlertIds = mutableSetOf<String>()
     private var hasLoadedInitialAlerts = false
+    private val lastAutoAlertKeyBySymbol = mutableMapOf<String, String>()
 
-    val userProfileState: StateFlow<UiState<UserProfile?>> = firestoreRepo.observeUserProfile(currentUserId)
-        .map<UserProfile?, UiState<UserProfile?>> { UiState.Success(it) }
-        .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            val rootError = firestoreError ?: error
-            Log.w(TAG, "Error observing user profile", rootError)
-            emit(UiState.Error(rootError.message ?: "Failed to load profile"))
-        }
+    val notificationsEnabled: StateFlow<Boolean> = localRepo.notificationsEnabledFlow
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
-            initialValue = UiState.Loading
+            initialValue = true
         )
 
-    val journalState: StateFlow<UiState<List<JournalEntry>>> = firestoreRepo.observeJournalEntries(currentUserId)
+    val journalState: StateFlow<UiState<List<JournalEntry>>> = localRepo.journalEntriesFlow
         .map<List<JournalEntry>, UiState<List<JournalEntry>>> { UiState.Success(it) }
         .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            val rootError = firestoreError ?: error
-            Log.w(TAG, "Error observing journal entries", rootError)
-            emit(UiState.Error(rootError.message ?: "Failed to observe trade journal"))
+            if (error is CancellationException) throw error
+            emit(UiState.Error(error.message ?: "Failed to read trade journal"))
         }
         .stateIn(
             scope = viewModelScope,
@@ -163,19 +134,14 @@ class FxVisionViewModel(
             initialValue = UiState.Loading
         )
 
-    val entryAlertsState: StateFlow<UiState<List<EntryAlert>>> = firestoreRepo.observeEntryAlerts(currentUserId)
+    val entryAlertsState: StateFlow<UiState<List<EntryAlert>>> = localRepo.entryAlertsFlow
         .map<List<EntryAlert>, UiState<List<EntryAlert>>> { alerts ->
             processIncomingAlerts(alerts)
             UiState.Success(alerts)
         }
         .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            val rootError = firestoreError ?: error
-            Log.w(TAG, "Error observing entry alerts", rootError)
-            emit(UiState.Error(rootError.message ?: "Failed to observe entry alerts"))
+            if (error is CancellationException) throw error
+            emit(UiState.Error(error.message ?: "Failed to read entry alerts"))
         }
         .stateIn(
             scope = viewModelScope,
@@ -185,6 +151,10 @@ class FxVisionViewModel(
 
     val liveMarketState: StateFlow<Map<String, MarketInstrument>> =
         marketRepo.observeLiveMarket { _selectedTimeframe.value }
+            .map { market ->
+                checkLiveMarketForEntries(market)
+                market
+            }
             .stateIn(
                 scope = viewModelScope,
                 started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
@@ -210,50 +180,6 @@ class FxVisionViewModel(
     )
     val currencySentimentsState: StateFlow<UiState<List<CurrencySentiment>>> = _currencySentimentsState.asStateFlow()
 
-    val adminUsersState: StateFlow<UiState<List<UserProfile>>> = if (isAdminUser) {
-        firestoreRepo.observeAllUsersForAdmin(currentUserId)
-            .map<List<UserProfile>, UiState<List<UserProfile>>> { UiState.Success(it) }
-            .catch { error ->
-                val firestoreError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (firestoreError == null && error is CancellationException) throw error
-                emit(UiState.Error((firestoreError ?: error).message ?: "Admin users load error"))
-            }
-            .stateIn(
-                scope = viewModelScope,
-                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
-                initialValue = UiState.Loading
-            )
-    } else {
-        MutableStateFlow(UiState.Success(emptyList()))
-    }
-
-    val adminPromoCodesState: StateFlow<UiState<List<PromoCode>>> = if (isAdminUser) {
-        firestoreRepo.observePromoCodesForAdmin(currentUserId)
-            .map<List<PromoCode>, UiState<List<PromoCode>>> { UiState.Success(it) }
-            .catch { error ->
-                val firestoreError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (firestoreError == null && error is CancellationException) throw error
-                emit(UiState.Error((firestoreError ?: error).message ?: "Promo codes load error"))
-            }
-            .stateIn(
-                scope = viewModelScope,
-                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
-                initialValue = UiState.Loading
-            )
-    } else {
-        MutableStateFlow(UiState.Success(emptyList()))
-    }
-
-    init {
-        viewModelScope.launch {
-            firestoreRepo.ensureUserProfile()
-        }
-    }
-
     fun selectTab(tab: AppTab) {
         _selectedTab.value = tab
     }
@@ -267,8 +193,8 @@ class FxVisionViewModel(
         _selectedTimeframe.value = tf
     }
 
-    fun setAutoBroadcastEntries(enabled: Boolean) {
-        _autoBroadcastEntries.value = enabled
+    fun setAutoNotifyEntries(enabled: Boolean) {
+        _autoNotifyEntries.value = enabled
     }
 
     fun dismissBannerAlert() {
@@ -285,40 +211,17 @@ class FxVisionViewModel(
         _isDemoChartActive.value = true
     }
 
-    fun canRunAiAnalysis(): Boolean {
-        val profile = (userProfileState.value as? UiState.Success)?.data ?: return true
-        if (profile.tierEnum == UserTier.VIP || isAdminUser) return true
-        val today = firestoreRepo.currentUtcDateKey()
-        val usedToday = if (profile.lastAnalysisDate == today) profile.dailyAnalysisCount else 0L
-        return usedToday < FREE_DAILY_LIMIT
-    }
-
-    fun remainingFreeAnalysesToday(): Int {
-        val profile = (userProfileState.value as? UiState.Success)?.data ?: return FREE_DAILY_LIMIT.toInt()
-        if (profile.tierEnum == UserTier.VIP || isAdminUser) return Int.MAX_VALUE
-        val today = firestoreRepo.currentUtcDateKey()
-        val usedToday = if (profile.lastAnalysisDate == today) profile.dailyAnalysisCount else 0L
-        return (FREE_DAILY_LIMIT - usedToday).coerceAtLeast(0L).toInt()
-    }
-
     fun analyzeChartBitmap(bitmap: Bitmap, pairHint: String? = null) {
-        if (!canRunAiAnalysis()) {
-            _analysisState.value = AiAnalysisState.Error(
-                "Daily Free limit (3/3 AI analyses) reached. Upgrade to VIP Pro for unlimited chart scans."
-            )
-            return
-        }
         viewModelScope.launch {
             _analysisState.value = AiAnalysisState.Analyzing("Scanning SMC structure, Order Blocks & FVGs...")
             try {
                 val setup = aiRepo.analyzeChartImage(bitmap, pairHint)
                 _analysisState.value = AiAnalysisState.Success(setup)
-                recordUsageAfterSuccess()
-                if (_autoBroadcastEntries.value &&
+                if (_autoNotifyEntries.value &&
                     setup.bias != TradeBias.CONSOLIDATION &&
                     setup.confidence >= 75
                 ) {
-                    broadcastSetupInternal(setup, AlertSource.AI_VISION, silentIfSuccessful = true)
+                    emitSetupAlertInternal(setup, AlertSource.AI_VISION, silentIfSuccessful = true)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -331,12 +234,6 @@ class FxVisionViewModel(
     }
 
     fun scanSelectedLiveChart() {
-        if (!canRunAiAnalysis()) {
-            _analysisState.value = AiAnalysisState.Error(
-                "Daily Free limit (3/3 AI analyses) reached. Upgrade to VIP Pro for unlimited live scans."
-            )
-            return
-        }
         val inst = liveMarketState.value[_selectedPair.value] ?: run {
             _toastMessage.tryEmit("Live market data still initializing...")
             return
@@ -357,12 +254,11 @@ class FxVisionViewModel(
                     pattern = inst.detectedPattern
                 )
                 _analysisState.value = AiAnalysisState.Success(setup)
-                recordUsageAfterSuccess()
-                if (_autoBroadcastEntries.value &&
+                if (_autoNotifyEntries.value &&
                     setup.bias != TradeBias.CONSOLIDATION &&
                     setup.confidence >= 75
                 ) {
-                    broadcastSetupInternal(setup, AlertSource.LIVE_SCANNER, silentIfSuccessful = true)
+                    emitSetupAlertInternal(setup, AlertSource.LIVE_SCANNER, silentIfSuccessful = true)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -374,27 +270,18 @@ class FxVisionViewModel(
         }
     }
 
-    private suspend fun recordUsageAfterSuccess() {
-        val profile = (userProfileState.value as? UiState.Success)?.data
-        firestoreRepo.recordAiAnalysisUsage(
-            userId = currentUserId,
-            existingCount = profile?.dailyAnalysisCount ?: 0L,
-            existingDate = profile?.lastAnalysisDate ?: ""
-        )
-    }
-
-    fun broadcastSetupToAllUsers(setup: TradeSetup, source: AlertSource = AlertSource.AI_VISION) {
+    fun triggerSetupAlert(setup: TradeSetup, source: AlertSource = AlertSource.AI_VISION) {
         if (setup.bias == TradeBias.CONSOLIDATION) {
-            _toastMessage.tryEmit("Consolidation setups cannot be broadcast as active entries.")
+            _toastMessage.tryEmit("Consolidation setups cannot trigger directional entry alerts.")
             return
         }
         viewModelScope.launch {
-            broadcastSetupInternal(setup, source, silentIfSuccessful = false)
+            emitSetupAlertInternal(setup, source, silentIfSuccessful = false)
         }
     }
 
-    fun broadcastScannerInstrumentEntry(instrument: MarketInstrument) {
-        val bias = if (instrument.h1Trend == com.example.data.model.TrendDirection.BEARISH) {
+    fun triggerScannerInstrumentAlert(instrument: MarketInstrument) {
+        val bias = if (instrument.h1Trend == TrendDirection.BEARISH) {
             TradeBias.BEARISH
         } else {
             TradeBias.BULLISH
@@ -406,7 +293,7 @@ class FxVisionViewModel(
         val tp2 = if (bias == TradeBias.BULLISH) entry + slDist * 3.5 else entry - slDist * 3.5
 
         viewModelScope.launch {
-            val res = firestoreRepo.broadcastEntryAlert(
+            val res = localRepo.addEntryAlert(
                 pair = instrument.symbol,
                 timeframe = _selectedTimeframe.value,
                 bias = bias,
@@ -420,14 +307,28 @@ class FxVisionViewModel(
                 source = AlertSource.LIVE_SCANNER
             )
             res.onSuccess {
-                _toastMessage.tryEmit("Entry alert sent to all FX Vision AI users!")
+                _toastMessage.tryEmit("Entry alert triggered for ${instrument.symbol}!")
             }.onFailure { err ->
-                _toastMessage.tryEmit(err.localizedMessage ?: "Failed to broadcast entry alert")
+                _toastMessage.tryEmit(err.localizedMessage ?: "Failed to create entry alert")
             }
         }
     }
 
-    private suspend fun broadcastSetupInternal(
+    private fun checkLiveMarketForEntries(market: Map<String, MarketInstrument>) {
+        if (!_autoNotifyEntries.value) return
+        val topConfluence = market.values
+            .filter { it.confluenceScore >= 88 && it.h1Trend != TrendDirection.NEUTRAL }
+            .maxByOrNull { it.confluenceScore } ?: return
+
+        val bias = if (topConfluence.h1Trend == TrendDirection.BEARISH) TradeBias.BEARISH else TradeBias.BULLISH
+        val key = "${topConfluence.symbol}_${_selectedTimeframe.value}_${bias.name}"
+        if (lastAutoAlertKeyBySymbol[topConfluence.symbol] == key) return
+
+        lastAutoAlertKeyBySymbol[topConfluence.symbol] = key
+        triggerScannerInstrumentAlert(topConfluence)
+    }
+
+    private suspend fun emitSetupAlertInternal(
         setup: TradeSetup,
         source: AlertSource,
         silentIfSuccessful: Boolean
@@ -435,7 +336,7 @@ class FxVisionViewModel(
         val summary = setup.reasoning.firstOrNull() ?: setup.marketStructure.ifBlank {
             "Entry found on ${setup.pair} ${setup.timeframe}"
         }
-        val res = firestoreRepo.broadcastEntryAlert(
+        val res = localRepo.addEntryAlert(
             pair = setup.pair,
             timeframe = setup.timeframe,
             bias = setup.bias,
@@ -450,11 +351,11 @@ class FxVisionViewModel(
         )
         res.onSuccess {
             _toastMessage.tryEmit(
-                if (silentIfSuccessful) "Entry found & notified to all app users (${setup.pair})"
-                else "Entry alert broadcast to all app users!"
+                if (silentIfSuccessful) "Entry found & notified (${setup.pair})"
+                else "Entry alert sent!"
             )
         }.onFailure { err ->
-            _toastMessage.tryEmit(err.localizedMessage ?: "Alert broadcast failed")
+            _toastMessage.tryEmit(err.localizedMessage ?: "Alert failed")
         }
     }
 
@@ -464,13 +365,11 @@ class FxVisionViewModel(
             hasLoadedInitialAlerts = true
             return
         }
-        val profile = (userProfileState.value as? UiState.Success)?.data
-        val notificationsEnabled = profile?.notificationsEnabled ?: true
         val newestUnseen = alerts.firstOrNull { it.id.isNotBlank() && !seenAlertIds.contains(it.id) }
         alerts.forEach { if (it.id.isNotBlank()) seenAlertIds.add(it.id) }
         if (newestUnseen != null) {
             _activeBannerAlert.value = newestUnseen
-            if (notificationsEnabled) {
+            if (notificationsEnabled.value) {
                 _newEntryNotificationEvent.tryEmit(newestUnseen)
             }
         }
@@ -493,7 +392,7 @@ class FxVisionViewModel(
     fun saveSetupToJournal(setup: TradeSetup) {
         viewModelScope.launch {
             val session = SessionClock.activeSession()
-            val res = firestoreRepo.saveJournalEntry(currentUserId, setup, session)
+            val res = localRepo.saveJournalEntry(setup, session)
             res.onSuccess {
                 _toastMessage.tryEmit("Saved ${setup.pair} setup to AI Trade Journal")
             }.onFailure { err ->
@@ -504,7 +403,7 @@ class FxVisionViewModel(
 
     fun updateJournalOutcome(entryId: String, status: JournalStatus, rMultiple: Double, notes: String) {
         viewModelScope.launch {
-            val res = firestoreRepo.updateJournalEntryOutcome(currentUserId, entryId, status, rMultiple, notes)
+            val res = localRepo.updateJournalEntryOutcome(entryId, status, rMultiple, notes)
             res.onSuccess {
                 _toastMessage.tryEmit("Updated trade outcome to ${status.name}")
             }.onFailure { err ->
@@ -515,7 +414,7 @@ class FxVisionViewModel(
 
     fun deleteJournalEntry(entryId: String) {
         viewModelScope.launch {
-            val res = firestoreRepo.deleteJournalEntry(currentUserId, entryId)
+            val res = localRepo.deleteJournalEntry(entryId)
             res.onSuccess {
                 _toastMessage.tryEmit("Deleted journal entry")
             }.onFailure { err ->
@@ -550,7 +449,6 @@ class FxVisionViewModel(
         }
     }
 
-    // Risk Calculator updates
     fun updateBalanceInput(value: String) {
         _riskCalcState.update { it.copy(accountBalanceInput = value) }
     }
@@ -592,94 +490,10 @@ class FxVisionViewModel(
         )
     }
 
-    // VIP & Notifications
-    fun activateFreeVipTrial() {
-        viewModelScope.launch {
-            val res = firestoreRepo.activateFreeVipTrial(currentUserId)
-            res.onSuccess {
-                _toastMessage.tryEmit("VIP Pro activated! Unlimited AI scans unlocked.")
-            }.onFailure { err ->
-                _toastMessage.tryEmit(err.localizedMessage ?: "Failed to activate VIP trial")
-            }
-        }
-    }
-
-    fun redeemPromoCode(code: String) {
-        viewModelScope.launch {
-            val res = firestoreRepo.redeemPromoCode(currentUserId, code)
-            res.onSuccess {
-                _toastMessage.tryEmit("Promo code redeemed! Welcome to VIP Pro.")
-            }.onFailure { err ->
-                _toastMessage.tryEmit(err.localizedMessage ?: "Invalid or inactive promo code")
-            }
-        }
-    }
-
     fun setNotificationsEnabled(enabled: Boolean) {
         viewModelScope.launch {
-            val res = firestoreRepo.updateNotificationsEnabled(currentUserId, enabled)
-            res.onSuccess {
-                _toastMessage.tryEmit(if (enabled) "Entry notifications enabled" else "Entry notifications muted")
-            }
-        }
-    }
-
-    // Admin Studio Actions
-    fun adminSetUserTier(targetUid: String, tier: UserTier) {
-        if (!isAdminUser) return
-        viewModelScope.launch {
-            firestoreRepo.adminSetUserTier(targetUid, tier)
-                .onSuccess { _toastMessage.tryEmit("Updated user tier to ${tier.name}") }
-                .onFailure { _toastMessage.tryEmit(it.localizedMessage ?: "Tier update failed") }
-        }
-    }
-
-    fun adminCreatePromoCode(code: String, description: String) {
-        if (!isAdminUser) return
-        viewModelScope.launch {
-            firestoreRepo.adminCreatePromoCode(code, description)
-                .onSuccess { _toastMessage.tryEmit("Created promo code ${code.uppercase()}") }
-                .onFailure { _toastMessage.tryEmit(it.localizedMessage ?: "Promo creation failed") }
-        }
-    }
-
-    fun adminTogglePromoCode(code: String, active: Boolean) {
-        if (!isAdminUser) return
-        viewModelScope.launch {
-            firestoreRepo.adminTogglePromoCode(code, active)
-                .onSuccess { _toastMessage.tryEmit("Promo $code set to ${if (active) "active" else "inactive"}") }
-        }
-    }
-
-    fun adminBroadcastMarketAlert(
-        pair: String,
-        timeframe: String,
-        bias: TradeBias,
-        entryZone: String,
-        stopLoss: String,
-        tp1: String,
-        tp2: String,
-        summary: String
-    ) {
-        if (!isAdminUser) return
-        viewModelScope.launch {
-            firestoreRepo.broadcastEntryAlert(
-                pair = pair,
-                timeframe = timeframe,
-                bias = bias,
-                confidence = 92,
-                entryZone = entryZone,
-                stopLoss = stopLoss,
-                tp1 = tp1,
-                tp2 = tp2,
-                riskReward = "1:3.0",
-                summary = summary,
-                source = AlertSource.ADMIN_BROADCAST
-            ).onSuccess {
-                _toastMessage.tryEmit("Admin signal broadcast to all app users!")
-            }.onFailure {
-                _toastMessage.tryEmit(it.localizedMessage ?: "Admin broadcast failed")
-            }
+            localRepo.setNotificationsEnabled(enabled)
+            _toastMessage.tryEmit(if (enabled) "Entry notifications enabled" else "Entry notifications muted")
         }
     }
 
