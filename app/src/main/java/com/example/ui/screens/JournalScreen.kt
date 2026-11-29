@@ -56,6 +56,7 @@ import com.example.ui.components.DailyPnlCalendarCard
 import com.example.ui.components.EquityCurveCard
 import com.example.ui.components.GlassCard
 import com.example.ui.components.LegalDisclaimerFooter
+import com.example.ui.components.TradeHistorySection
 import com.example.ui.components.TradeTypeBadge
 import com.example.ui.theme.BearishCrimson
 import com.example.ui.theme.BearishCrimsonDim
@@ -70,6 +71,7 @@ import com.example.ui.theme.SurfaceElevated
 import com.example.ui.theme.SurfaceHigher
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
+import com.example.ui.viewmodel.AppTab
 import com.example.ui.viewmodel.FxVisionViewModel
 import com.example.ui.viewmodel.UiState
 
@@ -298,6 +300,24 @@ fun JournalScreen(
                             }
                         }
                     }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    // TRADE HISTORY (CLOSED SIGNALS WITH WIN/LOSS/BREAKEVEN & TP HIT STATUS)
+                    TradeHistorySection(
+                        alerts = alertsList,
+                        computeRealizedUsd = { alert ->
+                            viewModel.computeSignalDollarMetrics(
+                                alert = alert,
+                                balance = accountBalance,
+                                riskPct = riskPercent
+                            ).realizedUsd
+                        },
+                        onSelectPair = { pair ->
+                            viewModel.selectPair(pair)
+                            viewModel.selectTab(AppTab.ANALYZE)
+                        }
+                    )
 
                     Spacer(Modifier.height(14.dp))
 

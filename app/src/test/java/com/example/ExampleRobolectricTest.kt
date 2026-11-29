@@ -16,6 +16,9 @@ import com.example.data.model.StrategyConfig
 import com.example.data.model.StrategyType
 import com.example.data.model.TradeBias
 import com.example.data.model.TradeType
+import com.example.ui.components.TpHitState
+import com.example.ui.components.TradeOutcomeCategory
+import com.example.ui.components.classifyClosedSignal
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -53,6 +56,11 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("save_prop_firm_button").assertExists()
         composeTestRule.onNodeWithTag("nav_tab_journal").performClick()
         composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("trade_history_section").assertExists()
+        composeTestRule.onNodeWithTag("trade_history_filter_all").assertExists()
+        composeTestRule.onNodeWithTag("trade_history_filter_win").assertExists()
+        composeTestRule.onNodeWithTag("trade_history_filter_loss").assertExists()
+        composeTestRule.onNodeWithTag("trade_history_filter_breakeven").assertExists()
         composeTestRule.onNodeWithTag("nav_tab_analyze").performClick()
         composeTestRule.waitForIdle()
     }
@@ -197,5 +205,56 @@ class ExampleRobolectricTest {
         assertTrue(csv.contains("Scalp"))
         assertTrue(csv.contains("TP1_HIT"))
         assertTrue(csv.contains("200.00"))
+    }
+
+    @Test
+    fun `trade history classifies closed signals into Win Loss Breakeven and TP hit statuses`() {
+        val tp1Summary = classifyClosedSignal(
+            EntryAlert(id = "1", outcome = SignalOutcome.TP1_HIT.name, resultR = 1.8)
+        )
+        assertEquals(TradeOutcomeCategory.WIN, tp1Summary.outcome)
+        assertEquals("Win", tp1Summary.outcome.label)
+        assertEquals(TpHitState.HIT, tp1Summary.tp1Status)
+        assertEquals(TpHitState.NOT_HIT, tp1Summary.tp2Status)
+
+        val tp2Summary = classifyClosedSignal(
+            EntryAlert(id = "2", outcome = SignalOutcome.TP2_HIT.name, resultR = 3.2)
+        )
+        assertEquals(TradeOutcomeCategory.WIN, tp2Summary.outcome)
+        assertEquals(TpHitState.HIT, tp2Summary.tp1Status)
+        assertEquals(TpHitState.HIT, tp2Summary.tp2Status)
+
+        val slSummary = classifyClosedSignal(
+            EntryAlert(id = "3", outcome = SignalOutcome.SL_HIT.name, resultR = -1.0)
+        )
+        assertEquals(TradeOutcomeCategory.LOSS, slSummary.outcome)
+        assertEquals("Loss", slSummary.outcome.label)
+        assertEquals(TpHitState.MISSED, slSummary.tp1Status)
+        assertEquals(TpHitState.MISSED, slSummary.tp2Status)
+
+        val beSummary = classifyClosedSignal(
+            EntryAlert(id = "4", outcome = SignalOutcome.BREAKEVEN_HIT.name, resultR = 0.0)
+        )
+        assertEquals(TradeOutcomeCategory.BREAKEVEN, beSummary.outcome)
+        assertEquals("Breakeven", beSummary.outcome.label)
+        assertEquals(TpHitState.NOT_HIT, beSummary.tp1Status)
+        assertEquals(TpHitState.NOT_HIT, beSummary.tp2Status)
+
+        val earlyWin = classifyClosedSignal(
+            EntryAlert(id = "5", outcome = SignalOutcome.CLOSED_EARLY.name, resultPips = 22.0, resultR = 0.9)
+        )
+        assertEquals(TradeOutcomeCategory.WIN, earlyWin.outcome)
+        assertEquals(TpHitState.NOT_HIT, earlyWin.tp1Status)
+        assertEquals(TpHitState.NOT_HIT, earlyWin.tp2Status)
+
+        val earlyLoss = classifyClosedSignal(
+            EntryAlert(id = "6", outcome = SignalOutcome.CLOSED_EARLY.name, resultPips = -12.0, resultR = -0.5)
+        )
+        assertEquals(TradeOutcomeCategory.LOSS, earlyLoss.outcome)
+
+        val earlyBe = classifyClosedSignal(
+            EntryAlert(id = "7", outcome = SignalOutcome.CLOSED_EARLY.name, resultPips = 0.1, resultR = 0.01)
+        )
+        assertEquals(TradeOutcomeCategory.BREAKEVEN, earlyBe.outcome)
     }
 }
