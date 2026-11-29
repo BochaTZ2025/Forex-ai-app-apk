@@ -87,7 +87,29 @@ fun LiveCandlestickChart(
     modifier: Modifier = Modifier
 ) {
     val allCandles = instrument.candles
-    if (allCandles.isEmpty()) return
+    if (allCandles.isEmpty()) {
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .height(250.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(BgPrimary)
+                .border(1.dp, BorderGlass, RoundedCornerShape(16.dp))
+                .padding(16.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = if (instrument.isLiveFeedConnected && instrument.bidPrice > 0.0) {
+                    "Live Spot: ${instrument.formatPrice(instrument.bidPrice)} — Waiting for live OHLC candles or switch to TradingView / Deriv."
+                } else {
+                    "Offline — unable to reach live market candle feed. Tap refresh or switch to TradingView / Deriv."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = TextMuted
+            )
+        }
+        return
+    }
 
     var visibleCount by remember(instrument.symbol) { mutableIntStateOf(46) }
     var panBarsFromRight by remember(instrument.symbol, instrument.timeframe) { mutableFloatStateOf(0f) }

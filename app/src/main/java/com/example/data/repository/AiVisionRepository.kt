@@ -5,6 +5,7 @@ import android.util.Log
 import com.example.data.model.CurrencySentiment
 import com.example.data.model.CurrencyStrength
 import com.example.data.model.EconomicEvent
+import com.example.data.model.NewsArticle
 import com.example.data.model.TradeBias
 import com.example.data.model.TradeSetup
 import com.google.firebase.Firebase
@@ -28,6 +29,10 @@ class AiVisionRepository {
         properties = mapOf(
             "pair" to Schema.string("Detected currency pair or index such as XAUUSD, EURUSD, GBPUSD, USDJPY, GBPJPY, US30, NAS100"),
             "timeframe" to Schema.string("Detected chart timeframe such as M5, M15, M30, H1, H4, D1"),
+            "tradeType" to Schema.enumeration(
+                values = listOf("SCALP", "DAY_TRADE", "SWING"),
+                description = "Trade classification: SCALP (M1-M15), DAY_TRADE (M30-H1), or SWING (H4-D1)"
+            ),
             "bias" to Schema.enumeration(
                 values = listOf("BULLISH", "BEARISH", "CONSOLIDATION"),
                 description = "Primary directional market bias"
@@ -90,12 +95,16 @@ class AiVisionRepository {
         val scaledBitmap = scaleDownIfNeeded(bitmap, maxDim = 1440)
         val promptText = buildString {
             append(
-                "You are an institutional Smart Money Concepts (SMC) & Price Action forex analyst. " +
-                    "Analyze this candlestick chart screenshot carefully. Identify the instrument pair, timeframe, " +
-                    "market structure (BOS, CHoCH, liquidity sweeps), Order Blocks, Fair Value Gaps (FVGs), " +
-                    "Support/Resistance, and EMA/RSI confluence visible on the chart. " +
-                    "Read the price axis numbers accurately to compute realistic Entry Zone, Stop Loss, TP1, TP2, " +
-                    "Risk-to-Reward ratio (e.g. 1:2.6), and SL distance in pips."
+                "You are an institutional Forex Technical Analyst specializing in Smart Money Concepts (SMC/ICT) and Price Action. " +
+                    "Analyze this candlestick chart screenshot using the 5 core trading frameworks: " +
+                    "(1) SMC/ICT (Liquidity Sweeps, BOS/CHoCH, Order Blocks, Fair Value Gaps), " +
+                    "(2) Pure Price Action Support & Resistance (key levels, pin bars, engulfing candles), " +
+                    "(3) London/NY Session Breakout & Retest, " +
+                    "(4) 50/200 EMA Trend + RSI(14) Pullback Confluence, and " +
+                    "(5) Killzone Momentum Scalping. " +
+                    "Read the price axis accurately: NEVER give vague ranges like 'around 2300' — output exact price zones, " +
+                    "explicit Stop Loss, TP1, and TP2 enforcing a minimum 1:2 Risk-to-Reward ratio for directional setups, " +
+                    "SL distance in pips, concise confluence bullets naming the active strategy, and explicit invalidation criteria."
             )
             if (!pairHint.isNullOrBlank()) {
                 append(" If the ticker label is cropped or unclear, use context hint '$pairHint'.")
@@ -128,23 +137,51 @@ class AiVisionRepository {
     suspend fun analyzeLiveChartMetrics(
         symbol: String,
         timeframe: String,
-        livePrice: Double,
+        bidPrice: Double,
+        askPrice: Double,
         decimals: Int,
+        pipSize: Double,
         recentCloses: List<Double>,
         ema20: Double,
+        ema50: Double,
+        atr14: Double,
+        rsi14: Double,
+        swingHigh: Double,
+        swingLow: Double,
         obLow: Double,
         obHigh: Double,
-        pattern: String
+        h4Trend: String,
+        h1Trend: String,
+        m15Trend: String,
+        m5Trend: String,
+        pattern: String,
+        activeNewsWarning: String? = null,
+        strategySummary: String = ""
     ): TradeSetup {
         val fmt = "%.${decimals}f"
+        val atrPips = if (pipSize > 0.0) atr14 / pipSize else 0.0
+        val newsLine = if (!activeNewsWarning.isNullOrBlank()) {
+            "- RED-FOLDER NEWS ALERT: $activeNewsWarning (prefer CONSOLIDATION or wider SL / reduced risk)"
+        } else {
+            "- Economic News Risk: Clear of immediate 30-min Red-Folder lockout"
+        }
+        val strategyBlock = if (strategySummary.isNotBlank()) {
+            "\n- Quantitative Rule-Engine Readouts (MQL5/Pine v5):\n$strategySummary"
+        } else ""
         val prompt = """
-            You are an institutional SMC forex analyst. Evaluate live price action telemetry for $symbol on $timeframe:
-            - Current Spot Price: ${fmt.format(livePrice)}
-            - EMA-20 Value: ${fmt.format(ema20)}
+            You are an institutional SMC & Price Action forex analyst generating a real-account execution plan for $symbol on $timeframe.
+            Evaluate against the core institutional strategies (Scalp 8/21/50 EMA + ATR(14), Asian Range Breakout 00-07 GMT, MTF D1 200 EMA + H4 MACD/ADX(14), SMC/ICT Order Blocks & FVG, and Pure Price Action S&R):
+            - Live Bid / Ask: ${fmt.format(bidPrice)} / ${fmt.format(askPrice)} (pip size: $pipSize)
+            - Multi-Timeframe Trends: H4=$h4Trend | H1=$h1Trend | M15=$m15Trend | M5=$m5Trend
+            - EMA-20 / EMA-50: ${fmt.format(ema20)} / ${fmt.format(ema50)}
+            - RSI(14): ${"%.1f".format(rsi14)}
+            - ATR(14): ${fmt.format(atr14)} (${"%.1f".format(atrPips)} pips)
+            - 20-Bar Swing High / Low: ${fmt.format(swingHigh)} / ${fmt.format(swingLow)}
             - Nearest Order Block Zone: ${fmt.format(obLow)} - ${fmt.format(obHigh)}
             - Detected Structural Pattern: $pattern
+            $newsLine$strategyBlock
             - Last 12 Candle Closes: ${recentCloses.takeLast(12).joinToString(", ") { fmt.format(it) }}
-            Produce a structured institutional trade setup with exact Entry Zone, Stop Loss, TP1, TP2, Risk:Reward, SL pips, reasoning, and invalidation.
+            Compute exact Entry Zone near live Bid/Ask, structural Stop Loss placed beyond swing/OB + ATR buffer (never arbitrary), TP1 & TP2 enforcing >= 1:2.0 Risk:Reward for directional trades, exact slPips, 3-5 confluence bullets referencing the indicators and triggered strategy rules above, and concrete invalidation criteria. If MTF structure conflicts or Red-Folder news makes direction unsafe, output CONSOLIDATION.
         """.trimIndent()
 
         try {
@@ -165,15 +202,35 @@ class AiVisionRepository {
         }
     }
 
-    suspend fun analyzeMarketNewsSentiment(events: List<EconomicEvent>): List<CurrencySentiment> {
-        val digest = events.joinToString("\n") { ev ->
-            "- [${ev.currency} | ${ev.impact}] ${ev.title} (Forecast: ${ev.forecast}, Prev: ${ev.previous}): ${ev.aiBrief}"
+    suspend fun analyzeMarketNewsSentiment(
+        events: List<EconomicEvent>,
+        forexNews: List<NewsArticle> = emptyList()
+    ): List<CurrencySentiment> {
+        val calendarDigest = if (events.isNotEmpty()) {
+            events.take(15).joinToString("\n") { ev ->
+                "- [${ev.currency} | ${ev.impact}] ${ev.title} (Actual: ${ev.actual}, Forecast: ${ev.forecast}, Prev: ${ev.previous})"
+            }
+        } else {
+            "- No upcoming calendar releases loaded."
+        }
+        val headlinesDigest = if (forexNews.isNotEmpty()) {
+            forexNews.take(10).joinToString("\n") { art ->
+                "- [${art.source}] ${art.headline}"
+            }
+        } else {
+            "- No live headlines loaded."
         }
         val prompt = """
-            Analyze these upcoming macroeconomic calendar releases and summarize directional central-bank & macro sentiment
-            for USD, EUR, GBP, JPY, and GOLD (XAU):
-            $digest
-            Return one entry for each of USD, EUR, GBP, JPY, GOLD with strength (STRONG, NEUTRAL, WEAK), score 0..100, and concise 1-sentence rationale.
+            Analyze these REAL-TIME macroeconomic calendar releases and live Finnhub forex market headlines to compute
+            directional currency strength and sentiment for USD, EUR, GBP, JPY, and GOLD (XAU):
+            
+            ECONOMIC CALENDAR EVENTS:
+            $calendarDigest
+            
+            LIVE FOREX NEWS HEADLINES:
+            $headlinesDigest
+            
+            Return one entry for each of USD, EUR, GBP, JPY, GOLD with strength (STRONG, NEUTRAL, WEAK), score 0..100, and concise 1-sentence fundamental rationale grounded in the provided data.
         """.trimIndent()
 
         try {
@@ -221,9 +278,16 @@ class AiVisionRepository {
         if (reasoningList.isEmpty()) {
             reasoningList.add("Market structure & institutional order block alignment detected.")
         }
+        val tf = json.optString("timeframe", "M15").uppercase().ifBlank { "M15" }
+        val rawTradeType = json.optString("tradeType", "")
+        val resolvedType = if (rawTradeType.isNotBlank()) {
+            com.example.data.model.TradeType.fromRaw(rawTradeType)
+        } else {
+            com.example.data.model.TradeType.fromTimeframe(tf)
+        }
         return TradeSetup(
             pair = json.optString("pair", "XAUUSD").uppercase().ifBlank { "XAUUSD" },
-            timeframe = json.optString("timeframe", "M15").uppercase().ifBlank { "M15" },
+            timeframe = tf,
             bias = TradeBias.fromRaw(json.optString("bias", "BULLISH")),
             confidence = json.optInt("confidence", 80).coerceIn(0, 100),
             entryZone = json.optString("entryZone", "Market"),
@@ -234,7 +298,8 @@ class AiVisionRepository {
             slPips = json.optDouble("slPips", 25.0).coerceAtLeast(1.0),
             reasoning = reasoningList,
             invalidation = json.optString("invalidation", "Candle close beyond stop loss level."),
-            marketStructure = json.optString("marketStructure", "")
+            marketStructure = json.optString("marketStructure", ""),
+            tradeType = resolvedType
         )
     }
 

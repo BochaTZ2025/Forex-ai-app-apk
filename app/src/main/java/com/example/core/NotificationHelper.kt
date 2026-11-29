@@ -14,11 +14,12 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.data.model.EntryAlert
+import com.example.data.model.SignalManagementNotification
 
 object NotificationHelper {
     const val CHANNEL_ID = "fx_vision_entry_alerts"
-    private const val CHANNEL_NAME = "Entry Signal Broadcasts"
-    private const val CHANNEL_DESC = "Real-time AI & live market entry setups broadcast to all traders."
+    private const val CHANNEL_NAME = "Entry & Signal Management Alerts"
+    private const val CHANNEL_DESC = "Real-time AI entry signals, TP/SL hits, breakeven triggers, and market shift alerts."
 
     fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -47,6 +48,35 @@ object NotificationHelper {
     }
 
     fun showEntryAlertNotification(context: Context, alert: EntryAlert) {
+        val typeTag = alert.tradeTypeEnum.shortLabel
+        val title = "[$typeTag] ${alert.pair} ${alert.timeframe} • ${alert.bias} (${alert.confidence}%)"
+        val body = "Entry: ${alert.entryZone} | SL: ${alert.stopLoss} | TP1: ${alert.tp1} (${alert.riskReward})"
+        postNotification(
+            context = context,
+            notifId = alert.id.hashCode(),
+            title = title,
+            body = body,
+            bigText = "$body\n${alert.summary}"
+        )
+    }
+
+    fun showSignalManagementNotification(context: Context, event: SignalManagementNotification) {
+        postNotification(
+            context = context,
+            notifId = event.id.hashCode(),
+            title = event.title,
+            body = event.message,
+            bigText = event.message
+        )
+    }
+
+    private fun postNotification(
+        context: Context,
+        notifId: Int,
+        title: String,
+        body: String,
+        bigText: String
+    ) {
         ensureChannel(context)
         if (!hasNotificationPermission(context)) return
 
@@ -55,32 +85,23 @@ object NotificationHelper {
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
-            alert.id.hashCode(),
+            notifId,
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val title = "${alert.pair} ${alert.timeframe} • ${alert.bias} ENTRY (${alert.confidence}%)"
-        val body = "Entry: ${alert.entryZone} | SL: ${alert.stopLoss} | TP1: ${alert.tp1} (${alert.riskReward})"
-
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_notif_signal)
             .setContentTitle(title)
             .setContentText(body)
-            .setStyle(
-                NotificationCompat.BigTextStyle()
-                    .bigText("$body\n${alert.summary}")
-            )
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
             .build()
 
         try {
-            NotificationManagerCompat.from(context).notify(
-                alert.id.hashCode(),
-                notification
-            )
+            NotificationManagerCompat.from(context).notify(notifId, notification)
         } catch (_: SecurityException) {
             // Permission revoked mid-flight; safe no-op
         }

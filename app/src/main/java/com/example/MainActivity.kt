@@ -75,10 +75,16 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.core.NotificationHelper
 import com.example.core.configureAppCheck
+import com.example.data.model.StrategyConfig
 import com.example.data.repository.AiVisionRepository
+import com.example.data.repository.CloudSyncRepository
+import com.example.data.repository.DerivAccountRepository
 import com.example.data.repository.LocalDataRepository
 import com.example.data.repository.MarketDataRepository
+import com.example.data.repository.NewsRepository
 import com.example.ui.components.LiveEntryBroadcastBanner
+import com.example.ui.components.SignalManagementBanner
+import com.example.ui.screens.AccountBalanceModal
 import com.example.ui.screens.AlertSettingsModal
 import com.example.ui.screens.AnalyzeScreen
 import com.example.ui.screens.CalculatorScreen
@@ -89,6 +95,7 @@ import com.example.ui.theme.BgPrimary
 import com.example.ui.theme.BorderGlass
 import com.example.ui.theme.BullishEmerald
 import com.example.ui.theme.BullishEmeraldDim
+import com.example.ui.theme.CyanSignal
 import com.example.ui.theme.FXVisionTheme
 import com.example.ui.theme.GoldAccent
 import com.example.ui.theme.GoldAccentDim
@@ -97,6 +104,7 @@ import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.viewmodel.AppTab
 import com.example.ui.viewmodel.FxVisionViewModel
+import com.example.ui.viewmodel.UiState
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -128,11 +136,19 @@ fun FxVisionRoot() {
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
-                FxVisionViewModel(
+                var vmRef: FxVisionViewModel? = null
+                val vm = FxVisionViewModel(
                     localRepo = LocalDataRepository(app),
                     aiRepo = AiVisionRepository(),
-                    marketRepo = MarketDataRepository()
+                    marketRepo = MarketDataRepository(
+                        strategyConfigProvider = { vmRef?.currentStrategyConfig() ?: StrategyConfig() }
+                    ),
+                    newsRepo = NewsRepository(),
+                    derivRepo = DerivAccountRepository(),
+                    cloudRepo = CloudSyncRepository(app)
                 )
+                vmRef = vm
+                vm
             }
         }
     )
@@ -148,10 +164,18 @@ fun FxVisionAppShell(
 
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val activeBannerAlert by viewModel.activeBannerAlert.collectAsStateWithLifecycle()
+    val activeManagementBanner by viewModel.activeManagementBanner.collectAsStateWithLifecycle()
+    val alertsState by viewModel.entryAlertsState.collectAsStateWithLifecycle()
     val notificationsEnabled by viewModel.notificationsEnabled.collectAsStateWithLifecycle()
     val autoNotifyEntries by viewModel.autoNotifyEntries.collectAsStateWithLifecycle()
+    val accountBalance by viewModel.accountBalance.collectAsStateWithLifecycle()
+    val riskPercent by viewModel.riskPercentPerTrade.collectAsStateWithLifecycle()
+    val derivStatus by viewModel.derivAccountStatus.collectAsStateWithLifecycle()
+    val savedDerivToken by viewModel.savedDerivToken.collectAsStateWithLifecycle()
+    val cloudSyncState by viewModel.cloudSyncState.collectAsStateWithLifecycle()
 
     var showSettingsModal by remember { mutableStateOf(false) }
+    var showBalanceModal by remember { mutableStateOf(false) }
     var hasNotifPermission by remember {
         mutableStateOf(NotificationHelper.hasNotificationPermission(context))
     }
@@ -181,6 +205,12 @@ fun FxVisionAppShell(
     LaunchedEffect(viewModel) {
         viewModel.newEntryNotificationEvent.collect { alert ->
             NotificationHelper.showEntryAlertNotification(context, alert)
+        }
+    }
+
+    LaunchedEffect(viewModel) {
+        viewModel.signalManagementNotificationEvent.collect { mgmtEvent ->
+            NotificationHelper.showSignalManagementNotification(context, mgmtEvent)
         }
     }
 
@@ -221,7 +251,7 @@ fun FxVisionAppShell(
                                 modifier = Modifier
                                     .size(10.dp)
                                     .clip(CircleShape)
-                                    .background(BullishEmerald)
+                                    .background(if (derivStatus.isConnected) CyanSignal else BullishEmerald)
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
@@ -240,14 +270,23 @@ fun FxVisionAppShell(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(50))
                                     .background(GoldAccentDim)
-                                    .border(1.dp, GoldAccent.copy(alpha = 0.55f), RoundedCornerShape(50))
-                                    .clickable { viewModel.selectTab(AppTab.SCANNER) }
+                                    .border(
+                                        1.dp,
+                                        if (derivStatus.isConnected) BullishEmerald.copy(alpha = 0.7f) else GoldAccent.copy(alpha = 0.55f),
+                                        RoundedCornerShape(50)
+                                    )
+                                    .clickable { showBalanceModal = true }
                                     .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    .testTag("top_bar_balance_button")
                             ) {
                                 Text(
-                                    text = "OPEN ACCESS",
+                                    text = if (derivStatus.isConnected) {
+                                        "Live $${"%,.0f".format(accountBalance)}"
+                                    } else {
+                                        "Bal $${"%,.0f".format(accountBalance)}"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = GoldAccent,
+                                    color = if (derivStatus.isConnected) BullishEmerald else GoldAccent,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
@@ -271,10 +310,35 @@ fun FxVisionAppShell(
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Tune,
-                                    contentDescription = "Notification settings",
-                                    tint = TextPrimary
+                                    contentDescription = "Notification and backup settings",
+                                    tint = if (cloudSyncState.isSignedIn) CyanSignal else TextPrimary
                                 )
                             }
+                        }
+                    }
+
+                    if (activeManagementBanner != null) {
+                        Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                            val currentAlerts = (alertsState as? UiState.Success)?.data.orEmpty()
+                            SignalManagementBanner(
+                                event = activeManagementBanner,
+                                onMoveToBreakeven = { alertId ->
+                                    currentAlerts.firstOrNull { it.id == alertId }?.let {
+                                        viewModel.moveSignalToBreakeven(it)
+                                    }
+                                },
+                                onCloseEarly = { alertId ->
+                                    currentAlerts.firstOrNull { it.id == alertId }?.let {
+                                        viewModel.closeSignalEarlyAtMarket(it)
+                                    }
+                                },
+                                onInspect = { pair ->
+                                    viewModel.selectPair(pair)
+                                    viewModel.selectTab(AppTab.SCANNER)
+                                    viewModel.dismissManagementBanner()
+                                },
+                                onDismiss = { viewModel.dismissManagementBanner() }
+                            )
                         }
                     }
 
@@ -384,6 +448,7 @@ fun FxVisionAppShell(
             notificationsEnabled = notificationsEnabled,
             autoNotifyEntries = autoNotifyEntries,
             hasNotificationPermission = hasNotifPermission,
+            cloudSyncState = cloudSyncState,
             onRequestNotificationPermission = {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -391,7 +456,23 @@ fun FxVisionAppShell(
             },
             onToggleNotifications = { viewModel.setNotificationsEnabled(it) },
             onToggleAutoNotify = { viewModel.setAutoNotifyEntries(it) },
+            onGoogleSignIn = { viewModel.signInWithGoogleForSync(context) },
+            onSyncNow = { viewModel.syncJournalWithCloud() },
+            onSignOut = { viewModel.signOutCloudSync(context) },
             onDismiss = { showSettingsModal = false }
+        )
+    }
+
+    if (showBalanceModal) {
+        AccountBalanceModal(
+            currentBalance = accountBalance,
+            currentRiskPercent = riskPercent,
+            derivStatus = derivStatus,
+            savedDerivToken = savedDerivToken,
+            onConnectDeriv = { viewModel.connectDerivAccount(it) },
+            onDisconnectDeriv = { viewModel.disconnectDerivAccount() },
+            onSave = { bal, pct -> viewModel.updateAccountBalanceAndRisk(bal, pct) },
+            onDismiss = { showBalanceModal = false }
         )
     }
 }

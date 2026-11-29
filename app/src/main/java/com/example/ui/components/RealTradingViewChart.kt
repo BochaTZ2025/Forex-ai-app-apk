@@ -3,8 +3,10 @@ package com.example.ui.components
 import android.annotation.SuppressLint
 import android.graphics.Color as AndroidColor
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -29,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -53,15 +56,28 @@ fun RealTradingViewChart(
     symbol: String,
     timeframe: String,
     onSwitchToNativeFallback: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onWebViewReady: (WebView?) -> Unit = {}
 ) {
     val tvSymbol = remember(symbol) { mapToTradingViewSymbol(symbol) }
     val tvInterval = remember(timeframe) { mapToTradingViewInterval(timeframe) }
     var reloadNonce by remember { mutableIntStateOf(0) }
     var isLoading by remember(tvSymbol, tvInterval, reloadNonce) { mutableStateOf(true) }
     var hasError by remember(tvSymbol, tvInterval, reloadNonce) { mutableStateOf(false) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
     val chartKey = "$tvSymbol|$tvInterval|$reloadNonce"
+
+    DisposableEffect(Unit) {
+        onDispose {
+            onWebViewReady(null)
+            runCatching {
+                webViewRef?.stopLoading()
+                webViewRef?.destroy()
+            }
+            webViewRef = null
+        }
+    }
 
     Column(
         modifier = modifier
@@ -79,75 +95,100 @@ fun RealTradingViewChart(
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
-                    WebView(ctx).apply {
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
-                        )
-                        setBackgroundColor(AndroidColor.parseColor("#0B0E14"))
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.databaseEnabled = true
-                        settings.useWideViewPort = true
-                        settings.loadWithOverviewMode = true
-                        settings.loadsImagesAutomatically = true
-                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                        settings.cacheMode = WebSettings.LOAD_DEFAULT
+                    try {
+                        WebView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            setBackgroundColor(AndroidColor.parseColor("#0B0E14"))
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.databaseEnabled = true
+                            settings.useWideViewPort = true
+                            settings.loadWithOverviewMode = true
+                            settings.loadsImagesAutomatically = true
+                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                            settings.cacheMode = WebSettings.LOAD_DEFAULT
 
-                        CookieManager.getInstance().setAcceptCookie(true)
-                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-
-                        // Prevent parent Compose verticalScroll from stealing chart pan/pinch gestures
-                        setOnTouchListener { v, event ->
-                            when (event.actionMasked) {
-                                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
-                                    v.parent?.requestDisallowInterceptTouchEvent(true)
-                                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                                    v.parent?.requestDisallowInterceptTouchEvent(false)
-                            }
-                            false
-                        }
-
-                        webChromeClient = WebChromeClient()
-                        webViewClient = object : WebViewClient() {
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                isLoading = false
+                            runCatching {
+                                CookieManager.getInstance().setAcceptCookie(true)
+                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                             }
 
-                            override fun onReceivedError(
-                                view: WebView?,
-                                request: WebResourceRequest?,
-                                error: WebResourceError?
-                            ) {
-                                if (request?.isForMainFrame == true) {
+                            // Prevent parent Compose verticalScroll from stealing chart pan/pinch gestures
+                            setOnTouchListener { v, event ->
+                                when (event.actionMasked) {
+                                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
+                                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                                }
+                                false
+                            }
+
+                            webChromeClient = WebChromeClient()
+                            webViewClient = object : WebViewClient() {
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    isLoading = false
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    error: WebResourceError?
+                                ) {
+                                    if (request?.isForMainFrame == true) {
+                                        isLoading = false
+                                        hasError = true
+                                    }
+                                }
+
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    val host = request?.url?.host.orEmpty()
+                                    return !(host.contains("tradingview.com"))
+                                }
+
+                                override fun onRenderProcessGone(
+                                    view: WebView?,
+                                    detail: RenderProcessGoneDetail?
+                                ): Boolean {
                                     isLoading = false
                                     hasError = true
+                                    return true
                                 }
                             }
-
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): Boolean {
-                                val host = request?.url?.host.orEmpty()
-                                return !(host.contains("tradingview.com"))
-                            }
+                            webViewRef = this
+                            onWebViewReady(this)
                         }
+                    } catch (_: Throwable) {
+                        isLoading = false
+                        hasError = true
+                        View(ctx)
                     }
                 },
-                update = { webView ->
+                update = { view ->
+                    val webView = view as? WebView ?: return@AndroidView
                     if (webView.tag != chartKey) {
                         webView.tag = chartKey
                         isLoading = true
                         hasError = false
                         val html = buildTradingViewHtml(tvSymbol, tvInterval)
-                        webView.loadDataWithBaseURL(
-                            "https://www.tradingview.com/",
-                            html,
-                            "text/html",
-                            "UTF-8",
-                            null
-                        )
+                        runCatching {
+                            webView.loadDataWithBaseURL(
+                                "https://www.tradingview.com/",
+                                html,
+                                "text/html",
+                                "UTF-8",
+                                null
+                            )
+                        }.onFailure {
+                            isLoading = false
+                            hasError = true
+                        }
                     }
                 }
             )

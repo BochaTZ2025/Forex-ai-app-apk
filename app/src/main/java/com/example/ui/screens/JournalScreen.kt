@@ -21,7 +21,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoGraph
 import androidx.compose.material.icons.filled.Book
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -29,6 +31,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -41,14 +44,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.JournalEntry
 import com.example.data.model.JournalStatus
 import com.example.ui.components.BiasBadge
+import com.example.ui.components.DailyPnlCalendarCard
+import com.example.ui.components.EquityCurveCard
 import com.example.ui.components.GlassCard
 import com.example.ui.components.LegalDisclaimerFooter
+import com.example.ui.components.TradeTypeBadge
 import com.example.ui.theme.BearishCrimson
 import com.example.ui.theme.BearishCrimsonDim
 import com.example.ui.theme.BgPrimary
@@ -69,8 +77,16 @@ import com.example.ui.viewmodel.UiState
 fun JournalScreen(
     viewModel: FxVisionViewModel
 ) {
+    val context = LocalContext.current
     val journalState by viewModel.journalState.collectAsStateWithLifecycle()
+    val alertsState by viewModel.entryAlertsState.collectAsStateWithLifecycle()
+    val accountBalance by viewModel.accountBalance.collectAsStateWithLifecycle()
+    val riskPercent by viewModel.riskPercentPerTrade.collectAsStateWithLifecycle()
+    val cloudSyncState by viewModel.cloudSyncState.collectAsStateWithLifecycle()
+
     var editingEntry by remember { mutableStateOf<JournalEntry?>(null) }
+
+    val alertsList = (alertsState as? UiState.Success)?.data.orEmpty()
 
     Column(
         modifier = Modifier
@@ -122,21 +138,71 @@ fun JournalScreen(
                         .maxByOrNull { (_, list) -> list.sumOf { it.rMultipleResult } }
                         ?.key ?: "--"
 
-                    // PERFORMANCE ANALYTICS DASHBOARD
+                    // EQUITY CURVE CHART
+                    EquityCurveCard(
+                        alerts = alertsList,
+                        journalEntries = entries,
+                        currentBalance = accountBalance,
+                        riskPercent = riskPercent
+                    )
+
+                    Spacer(Modifier.height(14.dp))
+
+                    // DAILY P&L CALENDAR HEATMAP
+                    DailyPnlCalendarCard(
+                        alerts = alertsList,
+                        journalEntries = entries,
+                        accountBalance = accountBalance,
+                        riskPercent = riskPercent
+                    )
+
+                    Spacer(Modifier.height(14.dp))
+
+                    // PERFORMANCE ANALYTICS & EXPORT DASHBOARD
                     GlassCard {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.AutoGraph,
-                                contentDescription = null,
-                                tint = GoldAccent,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "Performance Analytics",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = TextPrimary
-                            )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.AutoGraph,
+                                    contentDescription = null,
+                                    tint = GoldAccent,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Performance Analytics",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TextPrimary
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(BullishEmeraldDim)
+                                    .border(1.dp, BullishEmerald.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                                    .clickable { viewModel.exportTradeStatementCsv(context) }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    .testTag("export_csv_button"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Download,
+                                    contentDescription = "Export CSV statement",
+                                    tint = BullishEmerald,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "Export CSV",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = BullishEmerald,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                         Spacer(Modifier.height(12.dp))
                         Row(
@@ -173,6 +239,63 @@ fun JournalScreen(
                                 color = CyanSignal,
                                 modifier = Modifier.weight(1f)
                             )
+                        }
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    // OPTIONAL GOOGLE CLOUD SYNC CARD
+                    GlassCard(borderColor = CyanSignal.copy(alpha = 0.35f)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Icon(
+                                    imageVector = Icons.Default.CloudDone,
+                                    contentDescription = null,
+                                    tint = if (cloudSyncState.isSignedIn) BullishEmerald else CyanSignal,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = if (cloudSyncState.isSignedIn) {
+                                            "Cloud Sync: ${cloudSyncState.userEmail.ifBlank { cloudSyncState.userDisplayName }}"
+                                        } else {
+                                            "Cloud Backup (Optional)"
+                                        },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = TextPrimary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = cloudSyncState.statusMessage ?: "Sync your journal across devices with Google Sign-In",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextMuted
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            if (cloudSyncState.isSignedIn) {
+                                OutlinedButton(
+                                    onClick = { viewModel.syncJournalWithCloud() },
+                                    enabled = !cloudSyncState.isSyncing,
+                                    modifier = Modifier.testTag("journal_cloud_sync_button")
+                                ) {
+                                    Text(if (cloudSyncState.isSyncing) "Syncing..." else "Sync Now", color = BullishEmerald)
+                                }
+                            } else {
+                                Button(
+                                    onClick = { viewModel.signInWithGoogleForSync(context) },
+                                    enabled = !cloudSyncState.isSyncing,
+                                    colors = ButtonDefaults.buttonColors(containerColor = CyanSignal, contentColor = BgPrimary),
+                                    modifier = Modifier.testTag("journal_google_signin_button")
+                                ) {
+                                    Text("Google Sync", fontWeight = FontWeight.Bold)
+                                }
+                            }
                         }
                     }
 
@@ -379,7 +502,9 @@ private fun JournalEntryCard(
                     color = TextPrimary,
                     fontWeight = FontWeight.Bold
                 )
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
+                TradeTypeBadge(tradeType = entry.tradeTypeEnum)
+                Spacer(Modifier.width(6.dp))
                 BiasBadge(bias = entry.biasEnum)
             }
             Row(verticalAlignment = Alignment.CenterVertically) {

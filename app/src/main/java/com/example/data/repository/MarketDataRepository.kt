@@ -1,9 +1,8 @@
 package com.example.data.repository
 
+import com.example.core.TradingStrategyEngine
 import com.example.data.model.Candle
-import com.example.data.model.EconomicEvent
 import com.example.data.model.MarketInstrument
-import com.example.data.model.NewsImpact
 import com.example.data.model.TrendDirection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -20,21 +19,22 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.sin
-import kotlin.random.Random
 
 class MarketDataRepository(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(7, TimeUnit.SECONDS)
         .readTimeout(7, TimeUnit.SECONDS)
-        .build()
+        .build(),
+    private val strategyConfigProvider: () -> com.example.data.model.StrategyConfig = {
+        com.example.data.model.StrategyConfig()
+    }
 ) {
     private data class InstrumentSpec(
         val symbol: String,
@@ -59,6 +59,16 @@ class MarketDataRepository(
         val candles: List<Candle>,
         val regularMarketPrice: Double?
     )
+
+    private data class StrategyCandleContext(
+        val m15Candles: List<Candle>,
+        val h1Candles: List<Candle>,
+        val h4Candles: List<Candle>,
+        val d1Candles: List<Candle>
+    )
+
+    private val d1Cache = ConcurrentHashMap<String, Pair<Long, List<Candle>>>()
+    private val strategyContextCache = ConcurrentHashMap<String, StrategyCandleContext>()
 
     private val specs = listOf(
         InstrumentSpec(
@@ -147,6 +157,15 @@ class MarketDataRepository(
 
     val supportedPairs: List<String> = specs.map { it.symbol }
 
+    fun getCachedStrategyCandles(symbol: String): Triple<List<Candle>, List<Candle>, List<Candle>> {
+        val ctx = strategyContextCache[symbol]
+        return Triple(
+            ctx?.m15Candles.orEmpty(),
+            ctx?.h4Candles.orEmpty(),
+            ctx?.d1Candles.orEmpty()
+        )
+    }
+
     fun observeLiveMarket(
         timeframeProvider: () -> String,
         refreshTrigger: () -> Long = { 0L }
@@ -203,59 +222,131 @@ class MarketDataRepository(
                 }
             }.awaitAll().toMap()
 
+            // Fetch real 1H history for true higher-timeframe (H1 & H4) trend calculation
+            val h1BySymbol = if (timeframe != "H1" && timeframe != "H4") {
+                specs.map { spec ->
+                    async {
+                        spec.symbol to fetchBestCandles(spec.symbol, spec.yahooTickers, "H1")
+                    }
+                }.awaitAll().toMap()
+            } else {
+                emptyMap()
+            }
+
+            // Fetch real M15 history for exact Asian Range (00:00-07:00 GMT) Breakout strategy
+            val m15BySymbol = if (timeframe != "M15") {
+                specs.map { spec ->
+                    async {
+                        spec.symbol to fetchBestCandles(spec.symbol, spec.yahooTickers, "M15")
+                    }
+                }.awaitAll().toMap()
+            } else {
+                emptyMap()
+            }
+
+            // Fetch/cache D1 history (2y / ~500 bars) for exact Daily 200 EMA calculation
+            val nowMillis = System.currentTimeMillis()
+            val d1BySymbol = if (timeframe != "D1") {
+                specs.map { spec ->
+                    async {
+                        val cached = d1Cache[spec.symbol]
+                        if (cached != null && (nowMillis - cached.first) < 15 * 60_000L && cached.second.size >= 200) {
+                            spec.symbol to cached.second
+                        } else {
+                            val fetched = fetchBestCandles(spec.symbol, spec.yahooTickers, "D1")?.candles.orEmpty()
+                            if (fetched.isNotEmpty()) {
+                                d1Cache[spec.symbol] = nowMillis to fetched
+                            }
+                            spec.symbol to fetched
+                        }
+                    }
+                }.awaitAll().toMap()
+            } else {
+                emptyMap()
+            }
+
             val liveQuotes = quotesDeferred.await()
             val fallbackSpots = fallbackSpotsDeferred.await()
 
             val result = linkedMapOf<String, MarketInstrument>()
             for (spec in specs) {
                 val chartRes = chartsBySymbol[spec.symbol]
+                val h1ChartRes = h1BySymbol[spec.symbol]
+                val m15ChartRes = m15BySymbol[spec.symbol]
+                val rawD1Candles = if (timeframe == "D1") {
+                    chartRes?.candles.orEmpty()
+                } else {
+                    d1BySymbol[spec.symbol].orEmpty()
+                }
                 val quote = liveQuotes[spec.symbol]
                 val spotFromFallback = fallbackSpots[spec.symbol]
 
                 val rawCandles = chartRes?.candles.orEmpty()
                 val rawBid = quote?.bid ?: chartRes?.regularMarketPrice ?: spotFromFallback
 
-                val adjustedCandles = if (rawCandles.isNotEmpty()) {
-                    // If XAUUSD fell back to GC=F futures, shift candles by futures-spot basis to match MT5 spot XAUUSD
-                    if (spec.symbol == "XAUUSD" && quote != null) {
-                        val lastClose = rawCandles.last().close
-                        val basis = quote.bid - lastClose
-                        if (abs(basis) > lastClose * 0.002 && abs(basis) < lastClose * 0.05) {
-                            rawCandles.map { c ->
-                                c.copy(
-                                    open = c.open + basis,
-                                    high = c.high + basis,
-                                    low = c.low + basis,
-                                    close = c.close + basis
-                                )
-                            }
-                        } else {
-                            rawCandles
-                        }
-                    } else {
-                        rawCandles
-                    }
-                } else {
-                    val anchor = rawBid ?: spec.fallbackPrice
-                    generateFallbackCandles(spec, anchor, timeframe)
-                }
+                val adjustedCandles = shiftGoldFuturesBasisIfNeeded(spec.symbol, rawCandles, quote)
+                val adjustedH1Candles = shiftGoldFuturesBasisIfNeeded(
+                    spec.symbol,
+                    h1ChartRes?.candles.orEmpty(),
+                    quote
+                )
+                val adjustedM15Candles = shiftGoldFuturesBasisIfNeeded(
+                    spec.symbol,
+                    if (timeframe == "M15") rawCandles else m15ChartRes?.candles.orEmpty(),
+                    quote
+                )
+                val adjustedD1Candles = shiftGoldFuturesBasisIfNeeded(spec.symbol, rawD1Candles, quote)
 
                 val isLive = rawCandles.isNotEmpty() || quote != null || spotFromFallback != null
                 val pointSize = 10.0.pow(-spec.decimals)
-                val finalBid = rawBid ?: adjustedCandles.last().close
-                val finalAsk = quote?.ask ?: (finalBid + spec.defaultSpreadPoints * pointSize)
-                val finalCandles = mergeBidIntoLatestCandle(adjustedCandles, finalBid, timeframe)
+                val finalBid = rawBid ?: adjustedCandles.lastOrNull()?.close ?: 0.0
+                val finalAsk = when {
+                    quote != null -> quote.ask
+                    finalBid > 0.0 -> finalBid + spec.defaultSpreadPoints * pointSize
+                    else -> 0.0
+                }
+                val finalCandles = if (adjustedCandles.isNotEmpty() && finalBid > 0.0) {
+                    mergeBidIntoLatestCandle(adjustedCandles, finalBid, timeframe)
+                } else {
+                    adjustedCandles
+                }
+                val effectiveH1 = when {
+                    adjustedH1Candles.size >= 15 -> adjustedH1Candles
+                    timeframe == "H1" -> finalCandles
+                    else -> emptyList()
+                }
+                val effectiveH4 = when {
+                    timeframe == "H4" -> finalCandles
+                    effectiveH1.size >= 16 -> aggregateToH4(effectiveH1)
+                    else -> emptyList()
+                }
+                val effectiveM15 = if (adjustedM15Candles.isNotEmpty() && finalBid > 0.0) {
+                    mergeBidIntoLatestCandle(adjustedM15Candles, finalBid, "M15")
+                } else {
+                    adjustedM15Candles
+                }
+                strategyContextCache[spec.symbol] = StrategyCandleContext(
+                    m15Candles = effectiveM15,
+                    h1Candles = effectiveH1,
+                    h4Candles = effectiveH4,
+                    d1Candles = adjustedD1Candles
+                )
+
                 val sourceLabel = when {
                     rawCandles.isNotEmpty() && quote != null -> "MT5 Spot + OHLC"
                     rawCandles.isNotEmpty() -> "Live Market OHLC"
                     quote != null -> "Live Spot Feed"
                     spotFromFallback != null -> "FX Reference Rate"
-                    else -> "Offline Snapshot"
+                    else -> "Offline"
                 }
 
                 result[spec.symbol] = buildInstrument(
                     spec = spec,
                     candles = finalCandles,
+                    h1ReferenceCandles = effectiveH1,
+                    h4ReferenceCandles = effectiveH4,
+                    m15ReferenceCandles = effectiveM15,
+                    d1ReferenceCandles = adjustedD1Candles,
                     bidPrice = finalBid,
                     askPrice = finalAsk,
                     isLive = isLive,
@@ -265,6 +356,28 @@ class MarketDataRepository(
             }
             result
         }
+
+    private fun shiftGoldFuturesBasisIfNeeded(
+        symbol: String,
+        rawCandles: List<Candle>,
+        quote: BidAskQuote?
+    ): List<Candle> {
+        if (symbol != "XAUUSD" || rawCandles.isEmpty() || quote == null) return rawCandles
+        val lastClose = rawCandles.last().close
+        val basis = quote.bid - lastClose
+        return if (abs(basis) > lastClose * 0.002 && abs(basis) < lastClose * 0.05) {
+            rawCandles.map { c ->
+                c.copy(
+                    open = c.open + basis,
+                    high = c.high + basis,
+                    low = c.low + basis,
+                    close = c.close + basis
+                )
+            }
+        } else {
+            rawCandles
+        }
+    }
 
     private suspend fun fetchAllLiveBidAskQuotes(): Map<String, BidAskQuote> = coroutineScope {
         val fxQuotes = specs.filter { it.swissquotePair != null }.map { spec ->
@@ -360,9 +473,10 @@ class MarketDataRepository(
                 "D1" -> "1d"
                 else -> "15m"
             }
+            val limit = if (timeframe == "D1") 300 else 160
             try {
                 val req = Request.Builder()
-                    .url("https://api.binance.com/api/v3/klines?symbol=$binanceSymbol&interval=$interval&limit=140")
+                    .url("https://api.binance.com/api/v3/klines?symbol=$binanceSymbol&interval=$interval&limit=$limit")
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@withContext null
@@ -400,7 +514,7 @@ class MarketDataRepository(
             "M30" -> "30m" to "1mo"
             "H1" -> "1h" to "1mo"
             "H4" -> "1h" to "1mo"
-            "D1" -> "1d" to "6mo"
+            "D1" -> "1d" to "2y"
             else -> "15m" to "5d"
         }
         for (host in listOf("query1.finance.yahoo.com", "query2.finance.yahoo.com")) {
@@ -461,8 +575,9 @@ class MarketDataRepository(
                         rawCandles
                     }
                     if (normalized.isNotEmpty()) {
+                        val keepBars = if (timeframe == "D1") 320 else 160
                         return@withContext YahooChartResult(
-                            candles = normalized.takeLast(140),
+                            candles = normalized.takeLast(keepBars),
                             regularMarketPrice = regPrice
                         )
                     }
@@ -612,9 +727,19 @@ class MarketDataRepository(
         timeframe: String
     ): MarketInstrument {
         val updatedCandles = mergeBidIntoLatestCandle(inst.candles, quote.bid, timeframe)
+        val cachedCtx = strategyContextCache[spec.symbol]
+        val updatedM15 = if (cachedCtx != null && cachedCtx.m15Candles.isNotEmpty()) {
+            mergeBidIntoLatestCandle(cachedCtx.m15Candles, quote.bid, "M15")
+        } else {
+            cachedCtx?.m15Candles.orEmpty()
+        }
         return buildInstrument(
             spec = spec,
             candles = updatedCandles,
+            h1ReferenceCandles = cachedCtx?.h1Candles.orEmpty(),
+            h4ReferenceCandles = cachedCtx?.h4Candles.orEmpty(),
+            m15ReferenceCandles = updatedM15,
+            d1ReferenceCandles = cachedCtx?.d1Candles.orEmpty(),
             bidPrice = quote.bid,
             askPrice = quote.ask,
             isLive = true,
@@ -623,60 +748,13 @@ class MarketDataRepository(
         )
     }
 
-    private fun generateFallbackCandles(
-        spec: InstrumentSpec,
-        anchorClose: Double,
-        timeframe: String
-    ): List<Candle> {
-        val tfSeconds = timeframeSeconds(timeframe)
-        val tfMult = when (timeframe) {
-            "M1" -> 0.35
-            "M5" -> 0.65
-            "M15" -> 1.0
-            "M30" -> 1.3
-            "H1" -> 1.65
-            "H4" -> 2.4
-            "D1" -> 3.6
-            else -> 1.0
-        }
-        val count = 120
-        val nowSec = System.currentTimeMillis() / 1000L
-        val currentBucket = nowSec - (nowSec % tfSeconds)
-        val seed = spec.symbol.hashCode().toLong() + timeframe.hashCode()
-        val rng = Random(seed)
-
-        val rawPrices = DoubleArray(count + 1)
-        for (i in 0..count) {
-            val wave = sin(i * 0.22) * spec.volatility * tfMult * 1.15 +
-                cos(i * 0.09) * spec.volatility * tfMult * 0.65
-            val drift = (i.toDouble() / count) * spec.volatility * tfMult * 3.2
-            val noise = (rng.nextDouble() - 0.48) * spec.volatility * tfMult * 0.72
-            rawPrices[i] = anchorClose - spec.volatility * tfMult * 3.2 + drift + wave + noise
-        }
-        val offset = anchorClose - rawPrices[count]
-        val candles = ArrayList<Candle>(count)
-        for (i in 0 until count) {
-            val open = rawPrices[i] + offset
-            val close = rawPrices[i + 1] + offset
-            val wickUp = abs(rng.nextDouble()) * spec.volatility * tfMult * 0.55
-            val wickDown = abs(rng.nextDouble()) * spec.volatility * tfMult * 0.55
-            candles.add(
-                Candle(
-                    timestampSec = currentBucket - (count - 1 - i) * tfSeconds,
-                    open = open,
-                    high = max(open, close) + wickUp,
-                    low = min(open, close) - wickDown,
-                    close = close,
-                    volume = 900.0 + rng.nextDouble() * 3200.0
-                )
-            )
-        }
-        return candles
-    }
-
     private fun buildInstrument(
         spec: InstrumentSpec,
         candles: List<Candle>,
+        h1ReferenceCandles: List<Candle> = emptyList(),
+        h4ReferenceCandles: List<Candle> = emptyList(),
+        m15ReferenceCandles: List<Candle> = emptyList(),
+        d1ReferenceCandles: List<Candle> = emptyList(),
         bidPrice: Double,
         askPrice: Double,
         isLive: Boolean,
@@ -687,63 +765,158 @@ class MarketDataRepository(
         val ema20 = computeEma(closes, 20)
         val ema50 = computeEma(closes, 50)
         val rsi14 = computeRsi(closes, 14)
+        val atr14Val = computeAtr(candles, 14)
+        val lastRsiVal = rsi14.lastOrNull() ?: 50.0
 
-        val refIndex = (candles.size - 24).coerceAtLeast(0)
-        val refOpen = candles[refIndex].open
-        val changePct = if (refOpen > 0.0) ((bidPrice - refOpen) / refOpen) * 100.0 else 0.0
+        val changePct = if (candles.isNotEmpty() && bidPrice > 0.0) {
+            val refIndex = (candles.size - 24).coerceAtLeast(0)
+            val refOpen = candles[refIndex].open
+            if (refOpen > 0.0) ((bidPrice - refOpen) / refOpen) * 100.0 else 0.0
+        } else 0.0
 
-        val lastEma20 = ema20.lastOrNull() ?: bidPrice
-        val lastEma50 = ema50.lastOrNull() ?: bidPrice
-        val midEma = ema20.getOrElse((ema20.size - 8).coerceAtLeast(0)) { bidPrice }
-        val shortSlope = bidPrice - (candles.getOrElse((candles.size - 5).coerceAtLeast(0)) { candles.first() }.close)
+        val h4Trend: TrendDirection
+        val h1Trend: TrendDirection
+        val m15Trend: TrendDirection
+        val m5Trend: TrendDirection
+        val confluenceScore: Int
+        val obHigh: Double
+        val obLow: Double
+        val swingHighVal: Double
+        val swingLowVal: Double
+        val pattern: String
 
-        val h4Trend = when {
-            bidPrice > lastEma50 && lastEma20 >= lastEma50 -> TrendDirection.BULLISH
-            bidPrice < lastEma50 && lastEma20 <= lastEma50 -> TrendDirection.BEARISH
-            else -> TrendDirection.NEUTRAL
-        }
-        val h1Trend = when {
-            bidPrice > lastEma20 && lastEma20 >= midEma -> TrendDirection.BULLISH
-            bidPrice < lastEma20 && lastEma20 <= midEma -> TrendDirection.BEARISH
-            else -> TrendDirection.NEUTRAL
-        }
-        val m15Trend = when {
-            shortSlope > spec.pipSize * 2 -> TrendDirection.BULLISH
-            shortSlope < -spec.pipSize * 2 -> TrendDirection.BEARISH
-            else -> TrendDirection.NEUTRAL
-        }
-        val m5Trend = when {
-            candles.last().close > candles.last().open -> TrendDirection.BULLISH
-            candles.last().close < candles.last().open -> TrendDirection.BEARISH
-            else -> TrendDirection.NEUTRAL
-        }
+        if (candles.isNotEmpty() && bidPrice > 0.0) {
+            val effectiveH1 = when {
+                h1ReferenceCandles.size >= 15 -> h1ReferenceCandles
+                timeframe == "H1" -> candles
+                else -> emptyList()
+            }
+            val effectiveH4 = when {
+                timeframe == "H4" || timeframe == "D1" -> candles
+                effectiveH1.size >= 16 -> aggregateToH4(effectiveH1)
+                else -> emptyList()
+            }
 
-        val trends = listOf(h4Trend, h1Trend, m15Trend, m5Trend)
-        val bullCount = trends.count { it == TrendDirection.BULLISH }
-        val bearCount = trends.count { it == TrendDirection.BEARISH }
-        val alignedCount = max(bullCount, bearCount)
-        val baseScore = when (alignedCount) {
-            4 -> 91
-            3 -> 78
-            2 -> 61
-            else -> 48
-        }
-        val confluenceScore = (baseScore + (abs(changePct) * 4).toInt()).coerceIn(45, 97)
+            h4Trend = if (effectiveH4.size >= 8) {
+                computeTrendFromSeries(effectiveH4, bidPrice)
+            } else {
+                computeTrendFromSeries(candles, bidPrice)
+            }
 
-        val swingWindow = candles.takeLast(18)
-        val obCandle = if (bullCount >= bearCount) {
-            swingWindow.filter { it.close < it.open }.minByOrNull { it.low } ?: swingWindow.first()
+            h1Trend = if (effectiveH1.size >= 8) {
+                computeTrendFromSeries(effectiveH1, bidPrice)
+            } else {
+                computeTrendFromSeries(candles, bidPrice)
+            }
+
+            val lastEma20 = ema20.lastOrNull() ?: bidPrice
+            val midEma = ema20.getOrElse((ema20.size - 6).coerceAtLeast(0)) { bidPrice }
+            val shortSlope = bidPrice - (candles.getOrElse((candles.size - 4).coerceAtLeast(0)) { candles.first() }.close)
+
+            m15Trend = when {
+                bidPrice > lastEma20 && shortSlope > spec.pipSize -> TrendDirection.BULLISH
+                bidPrice < lastEma20 && shortSlope < -spec.pipSize -> TrendDirection.BEARISH
+                bidPrice > midEma && shortSlope > 0 -> TrendDirection.BULLISH
+                bidPrice < midEma && shortSlope < 0 -> TrendDirection.BEARISH
+                else -> TrendDirection.NEUTRAL
+            }
+            m5Trend = when {
+                candles.last().close > candles.last().open && shortSlope >= 0 -> TrendDirection.BULLISH
+                candles.last().close < candles.last().open && shortSlope <= 0 -> TrendDirection.BEARISH
+                else -> TrendDirection.NEUTRAL
+            }
+
+            val trends = listOf(h4Trend, h1Trend, m15Trend, m5Trend)
+            val bullCount = trends.count { it == TrendDirection.BULLISH }
+            val bearCount = trends.count { it == TrendDirection.BEARISH }
+            val alignedCount = max(bullCount, bearCount)
+            val rsiBonus = when {
+                bullCount > bearCount && lastRsiVal in 42.0..66.0 -> 5
+                bearCount > bullCount && lastRsiVal in 34.0..58.0 -> 5
+                else -> 0
+            }
+            val baseScore = when (alignedCount) {
+                4 -> 90
+                3 -> 78
+                2 -> 60
+                else -> 46
+            }
+            confluenceScore = (baseScore + rsiBonus).coerceIn(40, 97)
+
+            val swingWindow = candles.takeLast(20)
+            swingHighVal = swingWindow.maxOf { it.high }
+            swingLowVal = swingWindow.minOf { it.low }
+            val obCandle = if (bullCount >= bearCount) {
+                swingWindow.filter { it.close < it.open }.minByOrNull { it.low } ?: swingWindow.first()
+            } else {
+                swingWindow.filter { it.close > it.open }.maxByOrNull { it.high } ?: swingWindow.first()
+            }
+            obHigh = obCandle.high
+            obLow = obCandle.low
+            pattern = when {
+                alignedCount == 4 && bullCount == 4 -> "4/4 Bullish MTF + Demand OB"
+                alignedCount == 4 && bearCount == 4 -> "4/4 Bearish MTF + Supply OB"
+                bullCount >= 3 -> "Bullish BOS + Demand OB"
+                bearCount >= 3 -> "Bearish CHoCH + Supply OB"
+                else -> "Mixed Structure / Consolidation"
+            }
         } else {
-            swingWindow.filter { it.close > it.open }.maxByOrNull { it.high } ?: swingWindow.first()
-        }
-        val pattern = when {
-            bullCount >= 3 -> "Bullish BOS + Demand OB"
-            bearCount >= 3 -> "Bearish CHoCH + Supply OB"
-            else -> "Liquidity Consolidation Range"
+            h4Trend = TrendDirection.NEUTRAL
+            h1Trend = TrendDirection.NEUTRAL
+            m15Trend = TrendDirection.NEUTRAL
+            m5Trend = TrendDirection.NEUTRAL
+            confluenceScore = 0
+            obHigh = 0.0
+            obLow = 0.0
+            swingHighVal = 0.0
+            swingLowVal = 0.0
+            pattern = if (isLive) "Live Spot Only (Syncing OHLC)" else "Offline — Waiting for Live Feed"
         }
 
         val pointSize = 10.0.pow(-spec.decimals)
-        val spreadPoints = ((askPrice - bidPrice) / pointSize).roundToInt().coerceAtLeast(0)
+        val spreadPoints = if (askPrice > 0.0 && bidPrice > 0.0) {
+            ((askPrice - bidPrice) / pointSize).roundToInt().coerceAtLeast(0)
+        } else 0
+
+        val resolvedH1 = when {
+            h1ReferenceCandles.size >= 15 -> h1ReferenceCandles
+            timeframe == "H1" -> candles
+            else -> emptyList()
+        }
+        val resolvedH4 = when {
+            h4ReferenceCandles.isNotEmpty() -> h4ReferenceCandles
+            timeframe == "H4" -> candles
+            resolvedH1.size >= 16 -> aggregateToH4(resolvedH1)
+            else -> emptyList()
+        }
+        val resolvedM15 = when {
+            m15ReferenceCandles.isNotEmpty() -> m15ReferenceCandles
+            timeframe == "M15" -> candles
+            else -> emptyList()
+        }
+        val resolvedD1 = when {
+            d1ReferenceCandles.isNotEmpty() -> d1ReferenceCandles
+            timeframe == "D1" -> candles
+            else -> emptyList()
+        }
+
+        val strategySignals = if (isLive && bidPrice > 0.0 && askPrice > 0.0) {
+            TradingStrategyEngine.evaluateAll(
+                activeCandles = candles,
+                m15Candles = resolvedM15,
+                h4Candles = resolvedH4,
+                d1Candles = resolvedD1,
+                timeframe = timeframe,
+                bidPrice = bidPrice,
+                askPrice = askPrice,
+                spreadPoints = spreadPoints,
+                decimals = spec.decimals,
+                pipSize = spec.pipSize,
+                config = strategyConfigProvider()
+            )
+        } else {
+            emptyList()
+        }
 
         return MarketInstrument(
             symbol = spec.symbol,
@@ -760,8 +933,8 @@ class MarketDataRepository(
             ema20Series = ema20,
             ema50Series = ema50,
             rsi14Series = rsi14,
-            orderBlockHigh = obCandle.high,
-            orderBlockLow = obCandle.low,
+            orderBlockHigh = obHigh,
+            orderBlockLow = obLow,
             detectedPattern = pattern,
             h4Trend = h4Trend,
             h1Trend = h1Trend,
@@ -770,8 +943,46 @@ class MarketDataRepository(
             confluenceScore = confluenceScore,
             isLiveFeedConnected = isLive,
             timeframe = timeframe,
-            dataSourceLabel = dataSourceLabel
+            dataSourceLabel = dataSourceLabel,
+            atr14 = atr14Val,
+            lastRsi14 = lastRsiVal,
+            swingHigh = swingHighVal,
+            swingLow = swingLowVal,
+            strategySignals = strategySignals
         )
+    }
+
+    private fun computeTrendFromSeries(series: List<Candle>, spotPrice: Double): TrendDirection {
+        if (series.size < 5) return TrendDirection.NEUTRAL
+        val closes = series.map { it.close }
+        val ema20 = computeEma(closes, 20).lastOrNull() ?: spotPrice
+        val ema50 = computeEma(closes, 50).lastOrNull() ?: ema20
+        val prevEma20 = computeEma(closes, 20).let { list ->
+            list.getOrElse((list.size - 4).coerceAtLeast(0)) { ema20 }
+        }
+        return when {
+            spotPrice > ema50 && ema20 >= ema50 && ema20 >= prevEma20 -> TrendDirection.BULLISH
+            spotPrice < ema50 && ema20 <= ema50 && ema20 <= prevEma20 -> TrendDirection.BEARISH
+            spotPrice > ema20 && ema20 > prevEma20 -> TrendDirection.BULLISH
+            spotPrice < ema20 && ema20 < prevEma20 -> TrendDirection.BEARISH
+            else -> TrendDirection.NEUTRAL
+        }
+    }
+
+    private fun computeAtr(candles: List<Candle>, period: Int = 14): Double {
+        if (candles.size < 2) return 0.0
+        val trs = ArrayList<Double>(candles.size - 1)
+        for (i in 1 until candles.size) {
+            val curr = candles[i]
+            val prevClose = candles[i - 1].close
+            val tr = max(
+                curr.high - curr.low,
+                max(abs(curr.high - prevClose), abs(curr.low - prevClose))
+            )
+            trs.add(tr)
+        }
+        val window = trs.takeLast(period)
+        return if (window.isNotEmpty()) window.average() else 0.0
     }
 
     private fun computeEma(values: List<Double>, period: Int): List<Double> {
@@ -811,77 +1022,5 @@ class MarketDataRepository(
             out[i] = if (avgLoss == 0.0) 100.0 else 100.0 - (100.0 / (1.0 + avgGain / avgLoss))
         }
         return out
-    }
-
-    fun getUpcomingEconomicEvents(nowMillis: Long = System.currentTimeMillis()): List<EconomicEvent> {
-        val minuteMs = 60_000L
-        return listOf(
-            EconomicEvent(
-                id = "ev_cpi",
-                title = "US Core CPI (m/m)",
-                currency = "USD",
-                impact = NewsImpact.HIGH,
-                timestampMillis = nowMillis + 22 * minuteMs,
-                forecast = "0.3%",
-                previous = "0.3%",
-                actual = "--",
-                aiBrief = "High-volatility inflation release; spreads widen on XAUUSD and USD majors."
-            ),
-            EconomicEvent(
-                id = "ev_nfp",
-                title = "US Non-Farm Employment Change (NFP)",
-                currency = "USD",
-                impact = NewsImpact.HIGH,
-                timestampMillis = nowMillis + 195 * minuteMs,
-                forecast = "185K",
-                previous = "172K",
-                actual = "--",
-                aiBrief = "Primary labor market catalyst governing Fed rate-cut path and Dollar liquidity."
-            ),
-            EconomicEvent(
-                id = "ev_ecb",
-                title = "ECB Monetary Policy Statement",
-                currency = "EUR",
-                impact = NewsImpact.HIGH,
-                timestampMillis = nowMillis + 310 * minuteMs,
-                forecast = "3.25%",
-                previous = "3.25%",
-                actual = "--",
-                aiBrief = "Forward guidance tone drives EURUSD H4 institutional order flow."
-            ),
-            EconomicEvent(
-                id = "ev_boe",
-                title = "UK GDP (m/m) & BoE Watch",
-                currency = "GBP",
-                impact = NewsImpact.MEDIUM,
-                timestampMillis = nowMillis + 440 * minuteMs,
-                forecast = "0.2%",
-                previous = "0.1%",
-                actual = "--",
-                aiBrief = "Services inflation and growth divergence impact GBPUSD and GBPJPY."
-            ),
-            EconomicEvent(
-                id = "ev_boj",
-                title = "Tokyo Core CPI (y/y)",
-                currency = "JPY",
-                impact = NewsImpact.HIGH,
-                timestampMillis = nowMillis + 620 * minuteMs,
-                forecast = "2.1%",
-                previous = "1.8%",
-                actual = "--",
-                aiBrief = "Sticky Tokyo inflation increases BoJ tightening odds, strengthening JPY."
-            ),
-            EconomicEvent(
-                id = "ev_fomc",
-                title = "FOMC Meeting Minutes",
-                currency = "USD",
-                impact = NewsImpact.HIGH,
-                timestampMillis = nowMillis + 920 * minuteMs,
-                forecast = "Hawkish Hold",
-                previous = "25bp Cut",
-                actual = "--",
-                aiBrief = "Yield curve repricing directly impacts XAUUSD safe-haven bids."
-            )
-        )
     }
 }

@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
@@ -10,7 +9,6 @@ import android.webkit.WebView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -37,9 +35,10 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Calculate
 import androidx.compose.material.icons.filled.Campaign
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Button
@@ -69,22 +68,24 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
-import com.example.R
 import com.example.data.model.AlertSource
 import com.example.data.model.TradeBias
 import com.example.data.model.TradeSetup
 import com.example.ui.components.BiasBadge
+import com.example.ui.components.CorrelationExposureBanner
 import com.example.ui.components.DerivChartView
 import com.example.ui.components.GlassCard
 import com.example.ui.components.LegalDisclaimerFooter
 import com.example.ui.components.LiveCandlestickChart
+import com.example.ui.components.PropFirmLockoutBanner
 import com.example.ui.components.RealTradingViewChart
+import com.example.ui.components.SpreadStatusPill
+import com.example.ui.components.TradeTypeBadge
 import com.example.ui.components.VolatilityLockoutBanner
 import com.example.ui.theme.BearishCrimson
 import com.example.ui.theme.BearishCrimsonDim
@@ -117,14 +118,21 @@ fun AnalyzeScreen(
     val selectedTimeframe by viewModel.selectedTimeframe.collectAsStateWithLifecycle()
     val marketMap by viewModel.liveMarketState.collectAsStateWithLifecycle()
     val pickedUri by viewModel.selectedImageUri.collectAsStateWithLifecycle()
-    val isDemoActive by viewModel.isDemoChartActive.collectAsStateWithLifecycle()
     val analysisState by viewModel.analysisState.collectAsStateWithLifecycle()
     val autoNotify by viewModel.autoNotifyEntries.collectAsStateWithLifecycle()
     val selectedChartSource by viewModel.selectedChartSource.collectAsStateWithLifecycle()
+    val accountBalance by viewModel.accountBalance.collectAsStateWithLifecycle()
+    val riskPercent by viewModel.riskPercentPerTrade.collectAsStateWithLifecycle()
+    val strategyConfig by viewModel.strategyConfig.collectAsStateWithLifecycle()
+    val propFirmProgress by viewModel.propFirmProgress.collectAsStateWithLifecycle()
+    val exposureWarnings by viewModel.exposureWarnings.collectAsStateWithLifecycle()
     var derivWebView by remember { mutableStateOf<WebView?>(null) }
+    var tradingViewWebView by remember { mutableStateOf<WebView?>(null) }
+    var showPriceAlertModal by remember { mutableStateOf(false) }
+    var checklistSetup by remember { mutableStateOf<TradeSetup?>(null) }
 
     val currentInstrument = marketMap[selectedPair] ?: marketMap.values.firstOrNull()
-    val imminentNews = viewModel.hasImminentRedFolderNews()
+    val imminentNews by viewModel.imminentRedFolderEvent.collectAsStateWithLifecycle()
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -151,7 +159,13 @@ fun AnalyzeScreen(
     ) {
         Column(modifier = Modifier.widthIn(max = 720.dp)) {
             VolatilityLockoutBanner(event = imminentNews)
-            if (imminentNews != null) Spacer(Modifier.height(12.dp))
+            if (imminentNews != null) Spacer(Modifier.height(10.dp))
+            PropFirmLockoutBanner(progress = propFirmProgress)
+            if (propFirmProgress.config.enabled && (propFirmProgress.dailyLossLocked || propFirmProgress.maxDrawdownBreached)) {
+                Spacer(Modifier.height(10.dp))
+            }
+            CorrelationExposureBanner(warnings = exposureWarnings)
+            if (exposureWarnings.isNotEmpty()) Spacer(Modifier.height(10.dp))
 
             // 1. LIVE INTERACTIVE MT5-STYLE CANDLESTICK CHART
             GlassCard {
@@ -178,18 +192,30 @@ fun AnalyzeScreen(
                         }
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = currentInstrument?.let {
-                                "${it.symbol}  ${it.formatPrice(it.bidPrice)}"
-                            } ?: "$selectedPair  Loading...",
+                            text = when {
+                                currentInstrument == null -> "$selectedPair  Loading..."
+                                currentInstrument.bidPrice > 0.0 -> "${currentInstrument.symbol}  ${currentInstrument.formatPrice(currentInstrument.bidPrice)}"
+                                else -> "${currentInstrument.symbol}  Offline"
+                            },
                             style = MaterialTheme.typography.headlineSmall,
                             color = TextPrimary
                         )
-                        if (currentInstrument != null) {
-                            Text(
-                                text = "Bid ${currentInstrument.formatPrice(currentInstrument.bidPrice)}  •  Ask ${currentInstrument.formatPrice(currentInstrument.askPrice)}  •  Spread ${currentInstrument.spreadPoints} pts",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = TextMuted
-                            )
+                        if (currentInstrument != null && currentInstrument.bidPrice > 0.0) {
+                            Spacer(Modifier.height(2.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Bid ${currentInstrument.formatPrice(currentInstrument.bidPrice)} • Ask ${currentInstrument.formatPrice(currentInstrument.askPrice)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextMuted
+                                )
+                                SpreadStatusPill(
+                                    spreadPoints = currentInstrument.spreadPoints,
+                                    maxSpreadPoints = strategyConfig.maxSpreadPoints
+                                )
+                            }
                         }
                     }
 
@@ -210,6 +236,17 @@ fun AnalyzeScreen(
                                     fontWeight = FontWeight.Bold
                                 )
                             }
+                        }
+                        IconButton(
+                            onClick = { showPriceAlertModal = true },
+                            modifier = Modifier.testTag("set_price_alert_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.NotificationsActive,
+                                contentDescription = "Set custom price alert",
+                                tint = GoldAccent,
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
                         IconButton(
                             onClick = { viewModel.refreshMarketFeed() },
@@ -359,7 +396,8 @@ fun AnalyzeScreen(
                         RealTradingViewChart(
                             symbol = selectedPair,
                             timeframe = selectedTimeframe,
-                            onSwitchToNativeFallback = { viewModel.selectChartSource(ChartSource.SMC_OVERLAY) }
+                            onSwitchToNativeFallback = { viewModel.selectChartSource(ChartSource.SMC_OVERLAY) },
+                            onWebViewReady = { tradingViewWebView = it }
                         )
                     }
                     ChartSource.SMC_OVERLAY -> {
@@ -392,15 +430,26 @@ fun AnalyzeScreen(
                 ) {
                     Button(
                         onClick = {
-                            if (selectedChartSource == ChartSource.DERIV) {
-                                val captured = derivWebView?.let { captureNonBlankWebViewBitmap(it) }
-                                if (captured != null) {
-                                    viewModel.analyzeChartBitmap(captured, null)
-                                } else {
+                            when (selectedChartSource) {
+                                ChartSource.DERIV -> {
+                                    val captured = derivWebView?.let { captureNonBlankWebViewBitmap(it) }
+                                    if (captured != null) {
+                                        viewModel.analyzeChartBitmap(captured, null)
+                                    } else {
+                                        viewModel.scanSelectedLiveChart()
+                                    }
+                                }
+                                ChartSource.TRADINGVIEW -> {
+                                    val captured = tradingViewWebView?.let { captureNonBlankWebViewBitmap(it) }
+                                    if (captured != null) {
+                                        viewModel.analyzeChartBitmap(captured, selectedPair)
+                                    } else {
+                                        viewModel.scanSelectedLiveChart()
+                                    }
+                                }
+                                ChartSource.SMC_OVERLAY -> {
                                     viewModel.scanSelectedLiveChart()
                                 }
-                            } else {
-                                viewModel.scanSelectedLiveChart()
                             }
                         },
                         modifier = Modifier
@@ -493,43 +542,32 @@ fun AnalyzeScreen(
                         .testTag("chart_upload_zone"),
                     contentAlignment = Alignment.Center
                 ) {
-                    when {
-                        pickedUri != null -> {
-                            AsyncImage(
-                                model = pickedUri,
-                                contentDescription = "Uploaded chart screenshot",
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = ContentScale.Crop
+                    if (pickedUri != null) {
+                        AsyncImage(
+                            model = pickedUri,
+                            contentDescription = "Uploaded chart screenshot",
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop
+                        )
+                    } else {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                imageVector = Icons.Default.AddPhotoAlternate,
+                                contentDescription = "Pick chart screenshot",
+                                tint = BullishEmerald,
+                                modifier = Modifier.size(38.dp)
                             )
-                        }
-                        isDemoActive -> {
-                            Image(
-                                painter = painterResource(id = R.drawable.img_demo_xauusd_chart),
-                                contentDescription = "Demo XAUUSD candlestick chart",
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = ContentScale.Crop
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = "Tap to upload MT4 / MT5 / TradingView chart",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimary
                             )
-                        }
-                        else -> {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Icon(
-                                    imageVector = Icons.Default.AddPhotoAlternate,
-                                    contentDescription = "Pick chart screenshot",
-                                    tint = BullishEmerald,
-                                    modifier = Modifier.size(38.dp)
-                                )
-                                Spacer(Modifier.height(8.dp))
-                                Text(
-                                    text = "Tap to pick chart screenshot",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = TextPrimary
-                                )
-                                Text(
-                                    text = "Zero-permission Photo Picker • Instant SMC extraction",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = TextMuted
-                                )
-                            }
+                            Text(
+                                text = "Zero-permission Photo Picker • Real Vision AI setup",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextMuted
+                            )
                         }
                     }
                 }
@@ -589,28 +627,34 @@ fun AnalyzeScreen(
 
                     Button(
                         onClick = {
-                            viewModel.prepareDemoChartPreview()
-                            val demoBmp = BitmapFactory.decodeResource(
-                                context.resources,
-                                R.drawable.img_demo_xauusd_chart
-                            )
-                            if (demoBmp != null) {
-                                viewModel.analyzeChartBitmap(demoBmp, "XAUUSD")
+                            val activeWebView = when (selectedChartSource) {
+                                ChartSource.DERIV -> derivWebView
+                                ChartSource.TRADINGVIEW -> tradingViewWebView
+                                ChartSource.SMC_OVERLAY -> null
+                            }
+                            val captured = activeWebView?.let { captureNonBlankWebViewBitmap(it) }
+                            if (captured != null) {
+                                viewModel.analyzeChartBitmap(
+                                    captured,
+                                    if (selectedChartSource == ChartSource.DERIV) null else selectedPair
+                                )
+                            } else {
+                                viewModel.scanSelectedLiveChart()
                             }
                         },
                         modifier = Modifier
                             .weight(1.15f)
                             .height(48.dp)
-                            .testTag("load_demo_chart_button"),
+                            .testTag("analyze_live_feed_button"),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = GoldAccent,
                             contentColor = BgPrimary
                         )
                     ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Load Demo Chart", fontWeight = FontWeight.Bold)
+                        Text("Analyze Live Feed", fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -629,7 +673,7 @@ fun AnalyzeScreen(
                             )
                             Spacer(Modifier.width(10.dp))
                             Text(
-                                text = "Ready to analyze. Tap 'AI Scan Live Chart' or 'Load Demo Chart' for an instant Gemini Vision setup.",
+                                text = "Ready to analyze live market data. Tap 'AI Scan Live Chart' or upload an MT4/MT5 screenshot for an institutional setup.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = TextMuted
                             )
@@ -694,12 +738,15 @@ fun AnalyzeScreen(
                 is AiAnalysisState.Success -> {
                     TradeSetupResultCard(
                         setup = state.setup,
+                        accountBalance = accountBalance,
+                        riskPercent = riskPercent,
                         onCopy = { label, value ->
                             clipboard.setText(AnnotatedString(value))
                             viewModel.notifyToast("Copied $label: $value")
                         },
                         onCalculateLot = { viewModel.calculateLotSizeFromSetup(state.setup) },
                         onSaveToJournal = { viewModel.saveSetupToJournal(state.setup) },
+                        onRunChecklist = { checklistSetup = state.setup },
                         onTriggerAlert = { viewModel.triggerSetupAlert(state.setup, AlertSource.AI_VISION) }
                     )
                 }
@@ -709,14 +756,50 @@ fun AnalyzeScreen(
             LegalDisclaimerFooter()
         }
     }
+
+    if (showPriceAlertModal) {
+        PriceAlertModal(
+            initialPair = selectedPair,
+            livePrice = currentInstrument?.bidPrice ?: 0.0,
+            decimals = currentInstrument?.decimals ?: 2,
+            onCreate = { pair, target, dir, note ->
+                viewModel.createPriceAlert(pair, target, dir, note)
+            },
+            onDismiss = { showPriceAlertModal = false }
+        )
+    }
+
+    checklistSetup?.let { setup ->
+        val inst = marketMap[setup.pair] ?: currentInstrument
+        PreTradeChecklistModal(
+            pair = setup.pair,
+            tradeType = setup.tradeType,
+            bias = setup.bias,
+            spreadPoints = inst?.spreadPoints ?: 0,
+            maxSpreadPoints = strategyConfig.maxSpreadPoints,
+            imminentNews = imminentNews,
+            riskPercent = riskPercent,
+            riskReward = setup.riskReward,
+            onConfirm = {
+                viewModel.saveSetupToJournal(setup)
+                if (setup.bias != TradeBias.CONSOLIDATION) {
+                    viewModel.triggerSetupAlert(setup, AlertSource.AI_VISION)
+                }
+            },
+            onDismiss = { checklistSetup = null }
+        )
+    }
 }
 
 @Composable
 private fun TradeSetupResultCard(
     setup: TradeSetup,
+    accountBalance: Double,
+    riskPercent: Double,
     onCopy: (String, String) -> Unit,
     onCalculateLot: () -> Unit,
     onSaveToJournal: () -> Unit,
+    onRunChecklist: () -> Unit,
     onTriggerAlert: () -> Unit
 ) {
     val accent = when (setup.bias) {
@@ -737,12 +820,12 @@ private fun TradeSetupResultCard(
                     color = TextPrimary,
                     fontWeight = FontWeight.Bold
                 )
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .background(SurfaceHigher)
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
                 ) {
                     Text(
                         text = setup.timeframe,
@@ -750,7 +833,9 @@ private fun TradeSetupResultCard(
                         color = CyanSignal
                     )
                 }
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
+                TradeTypeBadge(tradeType = setup.tradeType)
+                Spacer(Modifier.width(6.dp))
                 BiasBadge(bias = setup.bias)
             }
 
@@ -839,6 +924,40 @@ private fun TradeSetupResultCard(
             )
         }
 
+        Spacer(Modifier.height(8.dp))
+
+        val baseR = setup.riskReward.split(":").lastOrNull()?.trim()?.toDoubleOrNull()?.coerceIn(0.5, 20.0) ?: 2.0
+        val riskUsd = accountBalance * (riskPercent / 100.0)
+        val tp1Usd = riskUsd * baseR
+        val tp2Usd = riskUsd * (baseR * 1.5)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(BullishEmeraldDim)
+                .border(1.dp, BullishEmerald.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
+            Text(
+                text = "PROJECTED RESULT ON $${"%,.0f".format(accountBalance)} (${riskPercent}% risk)",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextMuted,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = "If TP1 hits: +$${"%,.2f".format(tp1Usd)}  •  If TP2 hits: +$${"%,.2f".format(tp2Usd)}",
+                style = MaterialTheme.typography.labelMedium,
+                color = BullishEmerald,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "New Balance (TP1): $${"%,.2f".format(accountBalance + tp1Usd)}  •  SL Risk: -$${"%,.2f".format(riskUsd)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextPrimary
+            )
+        }
+
         Spacer(Modifier.height(12.dp))
 
         Text(
@@ -917,19 +1036,39 @@ private fun TradeSetupResultCard(
 
         if (setup.bias != TradeBias.CONSOLIDATION) {
             Spacer(Modifier.height(8.dp))
-            OutlinedButton(
-                onClick = onTriggerAlert,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .testTag("broadcast_setup_alert_button"),
-                shape = RoundedCornerShape(12.dp),
-                border = androidx.compose.foundation.BorderStroke(1.dp, GoldAccent.copy(alpha = 0.6f)),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = GoldAccent)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Default.Campaign, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Send Entry Alert Notification", fontWeight = FontWeight.SemiBold)
+                OutlinedButton(
+                    onClick = onRunChecklist,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("pre_trade_checklist_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, CyanSignal.copy(alpha = 0.6f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = CyanSignal)
+                ) {
+                    Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Checklist", fontWeight = FontWeight.SemiBold)
+                }
+
+                OutlinedButton(
+                    onClick = onTriggerAlert,
+                    modifier = Modifier
+                        .weight(1.25f)
+                        .height(48.dp)
+                        .testTag("broadcast_setup_alert_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, GoldAccent.copy(alpha = 0.6f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = GoldAccent)
+                ) {
+                    Icon(Icons.Default.Campaign, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Send Signal", fontWeight = FontWeight.SemiBold)
+                }
             }
         }
     }
